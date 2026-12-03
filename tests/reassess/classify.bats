@@ -253,22 +253,22 @@ reasons_of() { jq -r '.prs[0].reasons | join(" | ")' <<<"$output"; }
   [ -z "$output" ]
 }
 
-# Maintainer wait gate. NOW is 2026-10-31, so 7 days back is 2026-10-24.
+# Maintainer wait gate. NOW is 2026-10-31, so 3 days back is 2026-10-28.
 
-@test "C waits when another maintainer commented within 7 days" {
+@test "C waits when another maintainer commented within 3 days" {
   pr 3 carol
   publish
-  view 3 "[$(c dave 2026-10-28T00:00:00Z MEMBER)]" "[]" "[$(cm carol 2026-10-20T00:00:00Z)]"
+  view 3 "[$(c dave 2026-10-29T00:00:00Z MEMBER)]" "[]" "[$(cm carol 2026-10-20T00:00:00Z)]"
   threads 3 "[]"
   run_repo o/r
   [ "$(jq -r '.prs[0].bucket' <<<"$output")" = "C" ]
   [ "$(wait_of)" = "true" ]
-  [[ "$(reasons_of)" == *"waiting on author: dave engaged 3 days ago"* ]]
-  [ "$(jq -r '.prs[0].raw.last_maintainer_activity' <<<"$output")" = "2026-10-28T00:00:00Z" ]
+  [[ "$(reasons_of)" == *"waiting on author: dave engaged 2 days ago"* ]]
+  [ "$(jq -r '.prs[0].raw.last_maintainer_activity' <<<"$output")" = "2026-10-29T00:00:00Z" ]
   [ "$(jq -r '.prs[0].raw.author_last_activity' <<<"$output")" = "2026-10-20T00:00:00Z" ]
 }
 
-@test "C does not wait after 7+ quiet days since the maintainer engaged" {
+@test "C does not wait after 3+ quiet days since the maintainer engaged" {
   pr 3 carol
   publish
   view 3 "[$(c dave 2026-10-20T00:00:00Z OWNER)]" "[]" "[$(cm carol 2026-10-19T00:00:00Z)]"
@@ -276,10 +276,10 @@ reasons_of() { jq -r '.prs[0].reasons | join(" | ")' <<<"$output"; }
   run_repo o/r
   [ "$(jq -r '.prs[0].bucket' <<<"$output")" = "C" ]
   [ "$(wait_of)" = "false" ]
-  [[ "$(reasons_of)" == *"dave engaged 11 days ago; author quiet 7+ days"* ]]
+  [[ "$(reasons_of)" == *"dave engaged 11 days ago; author quiet 3+ days"* ]]
 }
 
-@test "C waits when the author was active within 7 days after a maintainer engaged" {
+@test "C waits when the author was active within 3 days after a maintainer engaged" {
   pr 3 carol
   publish
   view 3 "[$(c carol 2026-10-29T00:00:00Z)]" \
@@ -398,14 +398,14 @@ reasons_of() { jq -r '.prs[0].reasons | join(" | ")' <<<"$output"; }
   [ "$(wait_of)" = "true" ]
 }
 
-@test "exactly 7 days of quiet ends the wait; one second less does not" {
+@test "exactly 3 days of quiet ends the wait; one second less does not" {
   pr 3 carol
   publish
-  view 3 "[$(c dave 2026-10-24T00:00:00Z MEMBER)]" "[]" "[$(cm carol 2026-10-20T00:00:00Z)]"
+  view 3 "[$(c dave 2026-10-28T00:00:00Z MEMBER)]" "[]" "[$(cm carol 2026-10-20T00:00:00Z)]"
   threads 3 "[]"
   run_repo o/r
   [ "$(wait_of)" = "false" ]
-  view 3 "[$(c dave 2026-10-24T00:00:01Z MEMBER)]" "[]" "[$(cm carol 2026-10-20T00:00:00Z)]"
+  view 3 "[$(c dave 2026-10-28T00:00:01Z MEMBER)]" "[]" "[$(cm carol 2026-10-20T00:00:00Z)]"
   run_repo o/r
   [ "$(wait_of)" = "true" ]
 }
