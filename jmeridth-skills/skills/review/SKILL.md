@@ -45,39 +45,46 @@ Before assessing the diff or launching any review agents, answer "should we do t
 
 Before launching any reviewer models on someone else's PR, check whether another maintainer is already waiting on the author. Another maintainer is a non-bot human with `MEMBER`, `OWNER`, or `COLLABORATOR` association who is neither me nor the author. Their comments, reviews, and inline comments count. Approvals and resolved threads do not, since nobody is waiting on the author.
 
-- If another maintainer has engaged, and their last engagement or the author's last activity (comment, review reply, or commit) is less than 7 days old, stop. The orchestrator returns `status: needs-decision` proposing to wait, and names the maintainer and the timestamps
+- If another maintainer has engaged, and their last engagement or the author's last activity (comment, review reply, or commit) is less than 3 days old, stop. The orchestrator returns `status: needs-decision` proposing to wait, and names the maintainer and the timestamps
 - Skip this gate when I explicitly asked for this PR's review: the PR requests my review and a maintainer @-mentioned me, or I gave a direct instruction to review it anyway
-- The 7-day rule matches `reassess`, whose script flags such rows with `maintainer_wait`
+- The 3-day rule matches `reassess`, whose script flags such rows with `maintainer_wait`
 - Why: a full two-model review once ran on a PR where a maintainer's request to the author was still unanswered. Every finding was moot once the author responded
 
-**Audit:** Before launching reviewer models, list other maintainers who engaged, their last engagement, and the author's last activity. If any falls within 7 days and no explicit request is cited, stop and return `needs-decision`.
+**Audit:** Before launching reviewer models, list other maintainers who engaged, their last engagement, and the author's last activity. If any falls within 3 days and no explicit request is cited, stop and return `needs-decision`.
+
+### Delta-only re-review
+
+When I or another reviewer already reviewed an earlier head, review only what changed since: the author's own commits after that head, plus the conflict resolutions in any merge of main (`git show --remerge-diff <merge>`). Never diff across a merge of main with the compare view; it pulls in every main commit. Earlier findings that the new commits fixed are not re-reported; ones they left open are referenced, not restated. Size the tier below on the delta, not the whole PR.
 
 ### Multi-model review
 
-Scale the number of review agents (and which models) to the size and severity of the change, rather than always using a fixed count.
+Scale the number of review agents to the risk of the change. One strong reviewer finds nearly every correctness bug a panel finds; a second model earns its time on security, where an independent read matters.
 
 **First, assess the diff.** Count the changed lines (additions + deletions, **excluding** generated code, vendored deps, and lockfiles such as `go.sum`/`package-lock.json`), and identify what the change touches. Then pick the tier below and **state which tier and models you are using and why**.
 
 | Tier | When | Agents (models) |
 |------|------|-----------------|
-| **Docs/trivial** | Docs, comments, config, or other non-logic changes only | 1 agent: **Sonnet** |
-| **Small** | ≤ 150 changed lines, low risk, no security-sensitive paths | 1 agent: **Opus** |
-| **Medium** | ~150–400 changed lines, **or** any security-sensitive path | 2 agents: **Opus + Fable** |
-| **Large / critical** | > 400 changed lines, **or** high-severity / security-critical surface | 4 agents: **Opus, Sonnet, Haiku, Fable** |
+| **Light** | Docs, comments, or config only | 1 agent: **Sonnet** |
+| **Standard** | Any code change without a security-sensitive path, any size | 1 agent: **Opus** |
+| **Security** | Any security-sensitive path, any size | 2 agents: **Opus + Fable** |
 
-- **Severity overrides size.** Risk bumps the tier **up** regardless of line count: treat auth, crypto/signing, token or secret handling, HTTP handlers, `exec`, SQL, or access-control changes as **at least Medium** even for a tiny diff. When unsure, round up a tier.
-- **Opus is the default single reviewer.** Fable runs only in tiers with 2+ agents (Medium and Large/critical). Single-agent tiers use Opus (Small) or Sonnet (Docs/trivial).
+- **Security-sensitive paths** decide the tier, not line count: auth, crypto/signing, token or secret handling, HTTP handlers, `exec`, SQL, access control, workflow permissions, dependency and lockfile changes, and release or publishing pipelines. When unsure, treat it as security-sensitive.
+- **Opus is the default reviewer.** Sonnet takes docs-only changes, and Fable runs only in the Security tier, as the independent second read.
 - **Proceed with the tier you pick.** Never stop to confirm the tier, whatever the PR size. State the changed-line count, tier, and models in the report.
 - **Select models by family alias, not version.** Pass `opus`, `sonnet`, `haiku`, or `fable` as the agent's `model`. Each alias resolves to the latest model in that family (`opus` is Opus 5.5 or later), so new releases apply without editing this skill.
-- The orchestrator launches the chosen reviewer subagents in parallel, each on a different model. Instruct each agent to state its exact model ID at the top of its output. **Always display the exact model IDs that ran**, not just the family names.
-- Synthesize findings across all models — surface only issues that multiple models flag or that you independently verify. Present a unified, deduplicated report organized by severity.
+- In the Security tier, the orchestrator launches both reviewer subagents in parallel. Instruct each agent to state its exact model ID at the top of its output. **Always display the exact model IDs that ran**, not just the family names.
+- Synthesize findings across models: surface only issues that both flag or that you independently verify. Present a unified, deduplicated report organized by severity.
 
 ### What earns a finding
 
-Report a finding when the author needs to know something the diff doesn't tell them. Ask three questions of every candidate before it goes in the report:
+Report a finding when the author needs to know something the diff doesn't tell them.
+
+**Severity floor.** Report critical, high, and medium findings, and security findings at every severity. Drop low findings and nits, and do not spend tool calls verifying them. When I ask for nits (for example `/review <pr> --nits`), include lows as a collapsed "Optional" list in the summary, never as line comments.
+
+Ask three questions of every candidate that clears the floor before it goes in the report:
 
 1. **Is it true?** Verify it by reading the source, checking call sites, tracing data flow, or running a test. When it involves runtime behavior, write or run a test rather than speculating.
-2. **Has anyone already said it?** Check existing threads, review bodies, and other reviewers. If so, drop it or reference theirs.
+2. **Has anyone already said it?** Check existing threads, review bodies, other reviewers, and review bots (CodeRabbit, Copilot, and the like). If so, drop it or reference theirs. A bot's approval or silence is never evidence that the code is correct.
 3. **Would the author ship something wrong without it?** If not, drop it.
 
 Label each reported finding **Verified** (confirmed by code or test) or **Observation** (plausible, but depends on context outside the diff). Anything you could not confirm is not a finding. List it under "Couldn't confirm" in the summary with your reasoning.
@@ -139,7 +146,7 @@ Never duplicate a concern another reviewer already raised, and never post a verd
 - **Check template checklists with both marker styles** - PR checklist boxes appear as `- [x]` or `* [x]`; any scan matching only one style produces false "checklist missing" findings.
 - **Check docstring/comment accuracy** - verify that docstrings, comments, and commit messages describe what the code actually does. Comment findings fall into two classes:
   - **Wrong, stale, or misleading** is a correctness defect. Give it a real severity. People and agents trust comments over code, so a false one is how the next bug gets past review.
-  - **Redundant, padded, or restating the code** is style. Raise it once, as `low, non-blocking`, never per occurrence.
+  - **Redundant, padded, or restating the code** is style, below the severity floor. Raise it only when I ask for nits, and then once, never per occurrence.
   - A comment that predates the change is out of scope unless this diff made it false.
 
 ### Tone and voice

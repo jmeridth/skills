@@ -319,7 +319,7 @@ classify_pr() {
                           and (.body | test("@" + $login + "(?![A-Za-z0-9-])"; "i"))) | .who]
        | unique) as $mentioners
     | (($pr.roles | index("review-requested")) != null and ($mentioners | length) > 0) as $asked
-    | ($last_maint != null and ($now | secs) - ($quiet_since | secs) < 604800) as $recent
+    | ($last_maint != null and ($now | secs) - ($quiet_since | secs) < 259200) as $recent
     | ($my_review != null and ($now | secs) - ($my_review | secs) >= 604800
        and ($author_last == null or $author_last < $my_review)) as $stale
     | ([$checks.items[] | select(.bucket == "fail") | .name]) as $failing
@@ -355,7 +355,7 @@ classify_pr() {
           + (if $bucket == "C" and $last_maint != null and $asked then
                ["review explicitly requested by " + ($mentioners | join(", "))]
              elif $bucket == "C" and $last_maint != null and ($recent | not) then
-               [$maint_last.who + " engaged " + ($last_maint | days_ago) + "; author quiet 7+ days"]
+               [$maint_last.who + " engaged " + ($last_maint | days_ago) + "; author quiet 3+ days"]
              else [] end)
           + (if $bucket == "B" and $last_maint != null then
                ["maintainer " + $maint_last.who + " also engaged " + ($last_maint | days_ago)]
