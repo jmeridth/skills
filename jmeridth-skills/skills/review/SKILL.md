@@ -12,8 +12,6 @@ When asked to review a PR (by link or from current context) or the current featu
 
 Delegate every review to its own orchestrator subagent so the main context stays small and I can ask for more reviews in the same session. The main context never reads the diff, existing threads, or source files for a review it delegated.
 
-**Exception: the inline fast path.** Spawning agents costs more than the review itself for a small change. Review it in the main context, with no orchestrator and no reviewer subagent, when the diff is docs, comments or config only, or under 50 changed lines (same exclusions as the tier count) with no security-sensitive path. Every other section still applies, including "Pull latest first", "should we do this?", the maintainer wait, and the severity floor.
-
 - **One orchestrator per PR or branch.** Spawn it with the Agent tool (`general-purpose`, `model: opus`). When I ask for several reviews, spawn the orchestrators in a single message so they run concurrently.
 - **Brief it as a peer.** Pass the PR URL or branch, this skill's file path, and an instruction to run every section below except "Tone and voice", "AI attribution", "Writing style", "Drafting comments", and "Line-level targeting". Those stay in the main context.
 - **The orchestrator runs the workflow end to end:** sync to the head SHA, read existing threads, answer "should we do this?", size the diff, pick the tier, spawn one reviewer subagent per model in that tier (in parallel), verify and deduplicate their findings, and return the report.
@@ -66,12 +64,12 @@ Scale the number of review agents to the risk of the change. One strong reviewer
 
 | Tier | When | Agents (models) |
 |------|------|-----------------|
-| **Inline** | Docs, comments, or config only, **or** < 50 changed lines with no security-sensitive path | none: the main context reviews it (see the fast path above) |
-| **Standard** | Everything else without a security-sensitive path, any size | 1 agent: **Opus** |
+| **Light** | Docs, comments, or config only | 1 agent: **Sonnet** |
+| **Standard** | Any code change without a security-sensitive path, any size | 1 agent: **Opus** |
 | **Security** | Any security-sensitive path, any size | 2 agents: **Opus + Fable** |
 
 - **Security-sensitive paths** decide the tier, not line count: auth, crypto/signing, token or secret handling, HTTP handlers, `exec`, SQL, access control, workflow permissions, dependency and lockfile changes, and release or publishing pipelines. When unsure, treat it as security-sensitive.
-- **Opus is the default reviewer.** Fable runs only in the Security tier, as the independent second read.
+- **Opus is the default reviewer.** Sonnet takes docs-only changes, and Fable runs only in the Security tier, as the independent second read.
 - **Proceed with the tier you pick.** Never stop to confirm the tier, whatever the PR size. State the changed-line count, tier, and models in the report.
 - **Select models by family alias, not version.** Pass `opus`, `sonnet`, `haiku`, or `fable` as the agent's `model`. Each alias resolves to the latest model in that family (`opus` is Opus 5.5 or later), so new releases apply without editing this skill.
 - In the Security tier, the orchestrator launches both reviewer subagents in parallel. Instruct each agent to state its exact model ID at the top of its output. **Always display the exact model IDs that ran**, not just the family names.
