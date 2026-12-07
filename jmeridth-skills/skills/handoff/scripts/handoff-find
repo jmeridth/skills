@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Resolve handoff file paths for the handoff skill: where to write one,
+# which one to read for a topic, and what the default topic is.
+set -euo pipefail
+
+EX_USAGE=2
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  handoff-find write <repo-dir> <topic>
+  handoff-find --help
+
+write prints the path to write for today and creates its directory. A
+handoff already written today for the same topic gets the same path.
+
+Handoffs live in ${HANDOFF_ROOT:-$HOME/.claude/handoffs}/<repo>/ as
+YYYY-MM-DD-<slug>.md. <repo> is the main repository's directory name, even
+from a worktree.
+
+Exit codes: 1 no match, 2 usage error.
+USAGE
+}
+
+die_usage() {
+  echo "handoff-find: $1" >&2
+  exit "$EX_USAGE"
+}
+
+# slugify <text>: lowercase, runs of non [a-z0-9] become "-", trim "-".
+slugify() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'
+}
+
+# repo_name <dir>: directory name of the main repository containing <dir>.
+repo_name() {
+  local common
+  common="$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ||
+    die_usage "not a git repository: $1"
+  basename "$(dirname "$common")"
+}
+
+today() {
+  echo "${HANDOFF_TODAY:-$(date +%F)}"
+}
+
+handoff_dir() {
+  local name
+  # errexit does not reach inside $(...) on bash < 4.4, so check explicitly.
+  name="$(repo_name "$1")" || exit "$EX_USAGE"
+  echo "${HANDOFF_ROOT:-$HOME/.claude/handoffs}/$name"
+}
+
+# require_slug <topic>: echo the slug, or fail when it is empty.
+require_slug() {
+  local slug
+  slug="$(slugify "$1")"
+  [[ -n "$slug" ]] || die_usage "topic '$1' has no letters or digits"
+  echo "$slug"
+}
+
+cmd_write() {
+  [[ $# -eq 2 ]] || die_usage "write needs <repo-dir> <topic>"
+  local dir slug
+  slug="$(require_slug "$2")"
+  dir="$(handoff_dir "$1")"
+  mkdir -p "$dir"
+  echo "$dir/$(today)-$slug.md"
+}
+
+main() {
+  case "${1:-}" in
+    -h | --help)
+      usage
+      ;;
+    write)
+      shift
+      cmd_write "$@"
+      ;;
+    *)
+      usage >&2
+      exit "$EX_USAGE"
+      ;;
+  esac
+}
+
+main "$@"
