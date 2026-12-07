@@ -11,6 +11,7 @@ usage() {
 Usage:
   handoff-find read <repo-dir> <topic>
   handoff-find write <repo-dir> <topic>
+  handoff-find topic [<repo-dir>]
   handoff-find --help
 
 read prints the newest handoff whose topic is exactly <topic>, then each
@@ -19,6 +20,9 @@ the newest handoffs in the repo, and exits 1.
 
 write prints the path to write for today and creates its directory. A
 handoff already written today for the same topic gets the same path.
+
+topic prints the herdr workspace label when running in herdr, else the
+current git branch. It exits 1 with no output when neither is available.
 
 Handoffs live in ${HANDOFF_ROOT:-$HOME/.claude/handoffs}/<repo>/ as
 YYYY-MM-DD-<slug>.md. <repo> is the main repository's directory name, even
@@ -110,6 +114,26 @@ cmd_write() {
   echo "$dir/$(today)-$slug.md"
 }
 
+# herdr_label: the current herdr workspace label, or nothing.
+herdr_label() {
+  [[ -n "${HERDR_WORKSPACE_ID:-}" ]] || return 0
+  command -v herdr >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 0
+  herdr workspace get "$HERDR_WORKSPACE_ID" 2>/dev/null |
+    jq -r '.result.workspace.label // empty' 2>/dev/null || true
+}
+
+cmd_topic() {
+  [[ $# -le 1 ]] || die_usage "topic takes at most <repo-dir>"
+  local label branch
+  label="$(herdr_label)"
+  if [[ -n "$label" ]]; then
+    echo "$label"
+    return 0
+  fi
+  branch="$(git -C "${1:-.}" symbolic-ref --short -q HEAD 2>/dev/null)" || exit "$EX_NOMATCH"
+  echo "$branch"
+}
+
 main() {
   case "${1:-}" in
     -h | --help)
@@ -122,6 +146,10 @@ main() {
     write)
       shift
       cmd_write "$@"
+      ;;
+    topic)
+      shift
+      cmd_topic "$@"
       ;;
     *)
       usage >&2
