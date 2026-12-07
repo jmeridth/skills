@@ -15,6 +15,7 @@ FIND=<skill base directory>/scripts/handoff-find
 "$FIND" topic                 # herdr workspace label, else git branch; exit 1 if neither
 "$FIND" write . <topic>       # path to write today (same-day file reused); creates the dir
 "$FIND" read . <topic>        # match on line 1, "older: <path>" after; exit 1 prints NONE + 3 newest
+"$FIND" read .                # no topic: NONE + 3 newest, exit 1
 ```
 
 ## 1. Parse arguments
@@ -42,8 +43,8 @@ Examples:
 
 Use the argument if one was given. Otherwise run `"$FIND" topic`.
 
-- On a write, if `topic` exits 1 (no herdr label, detached HEAD), ask the user for a topic.
-- On a read, if `topic` exits 1, skip to the no-match flow in step 5.
+- On a write, if `topic` exits 1 (herdr label lookup failed, or detached HEAD outside herdr), ask the user for a topic.
+- On a read, if `topic` exits 1, run `"$FIND" read .` with no topic. It prints `NONE` and the newest handoffs, and step 5 handles that output.
 
 ## 4. Write
 
@@ -74,6 +75,8 @@ Rules for the content:
 - **What changed:** commits by short SHA and subject, plus uncommitted changes.
 - **What failed and why:** each failure with its cause. Write "Nothing failed." if nothing did. Never drop the section.
 - **Next step:** exactly one concrete action that a fresh context can start immediately.
+- Every GitHub PR or issue, Linear issue, and Jira issue is a clickable markdown link.
+- Never write secrets, tokens, or credential values.
 
 Correct Next step:
 
@@ -88,10 +91,8 @@ Wrong Next step (vague, several actions, needs this conversation):
 ## Next step
 Finish the remaining work we talked about, then clean things up and open a PR.
 ```
-- Every GitHub PR or issue, Linear issue, and Jira issue is a clickable markdown link.
-- Never write secrets, tokens, or credential values.
 
-3. Finish with the path and this line, and do not ask a yes/no question:
+Last, print the path and this line. Do not ask a yes/no question:
 
 > Type `/clear` then `/handoff <topic>` to continue in a fresh context, or close this one.
 
@@ -102,7 +103,8 @@ Finish the remaining work we talked about, then clean things up and open a PR.
    - **Exit 1:** the first line is `NONE`. If more paths follow, list them numbered and ask which to read. If none follow, say there are no handoffs for this repo and stop.
    - **Exit 2:** report the error and stop.
 2. Check for drift against the handoff:
-   - `git status --short` and the current branch, compared to the handoff's Branch.
+   - The current branch, compared to the handoff's Branch.
+   - `git status --short`, compared to the uncommitted changes listed under What changed. Uncommitted changes the handoff lists are expected, not drift.
    - `git log --oneline --since=<Written timestamp>` for commits made after the handoff.
    - Each path under Files involved still exists.
    - Whether the Next step already appears to be done.

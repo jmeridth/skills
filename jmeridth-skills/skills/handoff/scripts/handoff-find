@@ -9,20 +9,22 @@ EX_USAGE=2
 usage() {
   cat <<'USAGE'
 Usage:
-  handoff-find read <repo-dir> <topic>
+  handoff-find read <repo-dir> [<topic>]
   handoff-find write <repo-dir> <topic>
   handoff-find topic [<repo-dir>]
   handoff-find --help
 
 read prints the newest handoff whose topic is exactly <topic>, then each
 older one as "older: <path>". With no match it prints NONE, then up to 3 of
-the newest handoffs in the repo, and exits 1.
+the newest handoffs in the repo, and exits 1. With no <topic> it goes
+straight to that list.
 
 write prints the path to write for today and creates its directory. A
 handoff already written today for the same topic gets the same path.
 
 topic prints the herdr workspace label when running in herdr, else the
-current git branch. It exits 1 with no output when neither is available.
+current git branch. In herdr it never falls back to the branch. It exits 1
+with no output when no topic is available.
 
 Handoffs live in ${HANDOFF_ROOT:-$HOME/.claude/handoffs}/<repo>/ as
 YYYY-MM-DD-<slug>.md. <repo> is the main repository's directory name, even
@@ -42,12 +44,16 @@ slugify() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'
 }
 
-# repo_name <dir>: directory name of the main repository containing <dir>.
+# repo_name <dir>: directory name of the main worktree of the repository
+# containing <dir>. Git lists the main worktree first; a submodule is its own
+# repository, and a bare repository drops its trailing ".git".
 repo_name() {
-  local common
-  common="$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ||
+  local main
+  main="$(git -C "$1" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')" ||
     die_usage "not a git repository: $1"
-  basename "$(dirname "$common")"
+  [[ -n "$main" ]] || die_usage "not a git repository: $1"
+  main="$(basename "$main")"
+  echo "${main%.git}"
 }
 
 today() {
@@ -82,12 +88,14 @@ dated_handoffs() {
 }
 
 cmd_read() {
-  [[ $# -eq 2 ]] || die_usage "read needs <repo-dir> <topic>"
-  local dir slug all f first=""
-  slug="$(require_slug "$2")"
+  [[ $# -eq 1 || $# -eq 2 ]] || die_usage "read needs <repo-dir> [<topic>]"
+  local dir slug="" all f first=""
+  if [[ $# -eq 2 ]]; then
+    slug="$(require_slug "$2")"
+  fi
   dir="$(handoff_dir "$1")"
   all="$(dated_handoffs "$dir")"
-  while IFS= read -r f; do
+  [[ -n "$slug" ]] && while IFS= read -r f; do
     [[ -n "$f" && "$(basename "$f")" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}-(.+)\.md$ ]] || continue
     [[ "${BASH_REMATCH[1]}" == "$slug" ]] || continue
     if [[ -z "$first" ]]; then
@@ -129,6 +137,12 @@ cmd_topic() {
   if [[ -n "$label" ]]; then
     echo "$label"
     return 0
+  fi
+  # Inside herdr the branch is not a safe key: several workspaces can share
+  # one repo and branch.
+  if [[ -n "${HERDR_WORKSPACE_ID:-}" ]]; then
+    echo "handoff-find: in herdr but no workspace label resolved" >&2
+    exit "$EX_NOMATCH"
   fi
   branch="$(git -C "${1:-.}" symbolic-ref --short -q HEAD 2>/dev/null)" || exit "$EX_NOMATCH"
   echo "$branch"

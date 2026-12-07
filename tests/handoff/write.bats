@@ -73,3 +73,21 @@ setup() {
   run "$SCRIPT" write "$BATS_TEST_TMPDIR/plain" dispatch
   [ "$status" -eq 2 ]
 }
+
+@test "write inside a submodule uses the submodule name" {
+  SUB_SRC="$BATS_TEST_TMPDIR/subsrc"
+  git init -q -b main "$SUB_SRC"
+  git -C "$SUB_SRC" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init
+  git -C "$REPO" -c protocol.file.allow=always submodule add -q "$SUB_SRC" libs/mysub
+  run "$SCRIPT" write "$REPO/libs/mysub" dispatch
+  [ "$status" -eq 0 ]
+  [ "$output" = "$HANDOFF_ROOT/mysub/2026-12-07-dispatch.md" ]
+}
+
+@test "write inside a worktree of a bare repo uses the bare name without .git" {
+  git clone -q --bare "$REPO" "$BATS_TEST_TMPDIR/proj.git"
+  git -C "$BATS_TEST_TMPDIR/proj.git" worktree add -q "$BATS_TEST_TMPDIR/proj-wt" -b wt
+  run "$SCRIPT" write "$BATS_TEST_TMPDIR/proj-wt" dispatch
+  [ "$status" -eq 0 ]
+  [ "$output" = "$HANDOFF_ROOT/proj/2026-12-07-dispatch.md" ]
+}

@@ -24,22 +24,22 @@ setup() {
   [ "$output" = "feat/x" ]
 }
 
-@test "topic falls back to branch when herdr fails" {
+@test "topic inside herdr exits 1 when herdr fails" {
   HERDR_WORKSPACE_ID=w1 HERDR_STUB_FAIL=1 run "$SCRIPT" topic "$REPO"
-  [ "$status" -eq 0 ]
-  [ "$output" = "feat/x" ]
+  [ "$status" -eq 1 ]
+  [[ "$output" != *"feat/x"* ]]
 }
 
-@test "topic falls back to branch when label empty" {
+@test "topic inside herdr exits 1 when label empty" {
   HERDR_WORKSPACE_ID=w1 HERDR_STUB_LABEL="" run "$SCRIPT" topic "$REPO"
-  [ "$status" -eq 0 ]
-  [ "$output" = "feat/x" ]
+  [ "$status" -eq 1 ]
+  [[ "$output" != *"feat/x"* ]]
 }
 
-@test "topic falls back to branch when herdr is not installed" {
+@test "topic inside herdr exits 1 when herdr is not installed" {
   HERDR_WORKSPACE_ID=w1 PATH="/usr/bin:/bin" run "$SCRIPT" topic "$REPO"
-  [ "$status" -eq 0 ]
-  [ "$output" = "feat/x" ]
+  [ "$status" -eq 1 ]
+  [[ "$output" != *"feat/x"* ]]
 }
 
 @test "topic defaults repo-dir to current directory" {

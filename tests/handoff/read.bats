@@ -69,3 +69,13 @@ setup() {
   run "$SCRIPT" read "$REPO" '...'
   [ "$status" -eq 2 ]
 }
+
+@test "read with no topic lists 3 newest dated handoffs" {
+  touch_handoff myrepo 2026-10-01-b.md
+  touch_handoff myrepo 2026-11-01-c.md
+  run "$SCRIPT" read "$REPO"
+  [ "$status" -eq 1 ]
+  [ "${lines[0]}" = "NONE" ]
+  [ "${lines[1]}" = "$DIR/2026-11-01-c.md" ]
+  [ "${lines[2]}" = "$DIR/2026-10-01-b.md" ]
+}
