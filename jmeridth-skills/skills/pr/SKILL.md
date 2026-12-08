@@ -71,7 +71,7 @@ Rules:
 - Don't repeat the commit messages.
 - **No closing keywords in prose**: Never write GitHub closing keywords (`fix`/`fixes`/`fixed`, `close`/`closes`/`closed`, `resolve`/`resolves`/`resolved`, with or without a colon) directly before an issue number inside a paragraph or heading. GitHub treats `fixes #123` anywhere in the body as a close-on-merge link, so prose like "the failure this fixes: #123" will silently close #123 when the PR merges. Keep all such keywords confined to the dedicated reference lines at the top. When only mentioning an issue in prose, use a neutral phrasing such as "see #123" or "example: #123".
 - PR descriptions should be kept up to date with the actual changes -- verify before finalizing.
-- Present the draft to me for review before opening the PR.
+- Don't present the draft for review. Open the PR after the copyedit pass. I review the description on GitHub.
 
 Style:
 
@@ -83,7 +83,7 @@ Style:
 
 ### 4. Copyedit the draft
 
-Before presenting the draft, apply this pass every time:
+Before opening the PR, apply this pass every time:
 
 - Use active voice and positive statements.
 - Prefer specific nouns and verbs over vague abstractions.
