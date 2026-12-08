@@ -48,7 +48,7 @@ File modification time decides whether a handoff is in the window, not the date 
 
 1. **Handoffs in the window.** Every file in `~/.claude/handoffs/` whose modification time falls in the window. The model reads each one whole. Handoff formats vary, so the script does not parse sections.
 2. **Handoffs written today.** These update the status of yesterday's work, for example a PR that merged this morning. The "yesterday" answer uses them for status only. The "today" answer uses their open items and next steps.
-3. **Open sessions.** Each `~/.claude/sessions/<pid>.json` whose pid is alive names a session ID and working directory. The script finds the matching transcript under `~/.claude/projects/` and prints the user prompts whose timestamps fall in the window. Transcript timestamps are UTC, so the script converts them before comparing. This reads Claude Code internals. If the files are missing or don't parse, the script skips this source and says so on stderr.
+3. **Open sessions.** Each `~/.claude/sessions/<pid>.json` whose pid is alive names a session ID and working directory. The script finds the matching transcript under `~/.claude/projects/` and prints the user prompts typed from the window start to now. Transcript timestamps are UTC, so the script converts them before comparing. This reads Claude Code internals. If the files are missing or don't parse, the script skips this source and says so on stderr.
 
 The current session is skipped.
 
@@ -96,7 +96,7 @@ config: channel=<id or none> exclude=<words>
   <local timestamp> <prompt, first 200 chars>
 ```
 
-Flags: `--today`, `--since YYYY-MM-DD`. `STANDUP_NOW` (ISO timestamp) fixes the clock for tests.
+Flag: `--since YYYY-MM-DD`. The script always prints both handoff sections and the session prompts from the window start to now. The mode (`today` or not) only changes how the model uses them. `STANDUP_NOW` (ISO timestamp) fixes the clock for tests.
 
 Exit codes: 0 success, 2 usage error, 3 config error. Zero handoffs and zero sessions is still exit 0, and the model says there's nothing to report.
 

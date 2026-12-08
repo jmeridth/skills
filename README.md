@@ -47,6 +47,7 @@ New and changed skills arrive with the update. No per-repo setup is required.
 | `reassess` | Scan open PRs for new comments on yours, stale reviews, and PRs awaiting review, and list PRs you reviewed that merged or closed in the last 3 days. `reassess refresh` covers every org and repo in `~/.config/jmeridth-skills/config.yaml`. |
 | `repo-reset` | Pull latest main, switch to it, then clean up merged branches and worktrees. |
 | `handoff` | Write a handoff when closing a context, or read the matching one in a fresh context and continue. `/handoff <topic>` matches by topic; with no topic it uses the herdr workspace label or the git branch. Handoffs share one folder as `YYYY-MM-DD--<repo>--<topic>.md`, and a read searches every repo by exact topic, then by keyword. |
+| `standup` | Draft a standup from recent handoffs and open Claude Code sessions, grouped by project with links. `/standup` covers the last business day, `/standup today` covers today, and `since YYYY-MM-DD` moves the window start. Set `standup.slack.channel` in `~/.config/jmeridth-skills/config.yaml` to stage a Slack draft. It never sends. |
 | `gha-standards` | GitHub Actions workflow standards: security hardening, permissions, conventions. |
 | `go-standards` | Go coding standards: syntax preferences, libraries, code quality, package design, testing. |
 | `go-security-review` | Security-focused differential review of Go changes with regression test generation. |
