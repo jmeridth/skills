@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Gather the raw material for the standup skill: the reporting window, the
-# standup config, and (in later sections) handoffs and open sessions.
+# standup config, handoffs, and prompts from open sessions.
 set -euo pipefail
 
 EX_USAGE=2
@@ -19,6 +19,9 @@ Prints the reporting window and the standup config, all in local time:
 The window ends at today 00:00. It starts at yesterday 00:00, except on
 Monday, Saturday and Sunday, when it starts at the most recent Friday 00:00.
 --since replaces the start with a date.
+
+The sessions section lists open Claude Code sessions (except the current one)
+with the prompts typed from the window start to now.
 
 Environment overrides:
   HANDOFF_ROOT        default ~/.claude/handoffs
@@ -216,6 +219,50 @@ list_handoffs() {
   fi
 }
 
+# list_sessions <start epoch> <now epoch>: print the sessions section. Lists
+# live Claude Code sessions (not this one) with the prompts typed from start
+# to now, oldest first. Problem sessions print a note to stderr and are skipped.
+list_sessions() {
+  local dir="${STANDUP_CLAUDE_DIR:-$HOME/.claude}" f info pid sid cwd tf out
+  local records=()
+  echo "== sessions"
+  [[ -d "$dir/sessions" ]] || return 0
+  for f in "$dir"/sessions/*.json; do
+    [[ -f "$f" ]] || continue
+    if ! info="$(jq -r '[.pid, .sessionId, .cwd] | @tsv' "$f" 2>/dev/null)" || [[ -z "$info" ]]; then
+      echo "standup-gather: skipping unreadable session file: $f" >&2
+      continue
+    fi
+    records+=("$info")
+  done
+  [[ "${#records[@]}" -gt 0 ]] || return 0
+  while IFS=$'\t' read -r pid sid cwd; do
+    [[ "$pid" =~ ^[0-9]+$ && -n "$sid" ]] || continue
+    [[ "$sid" != "${CLAUDE_CODE_SESSION_ID:-}" ]] || continue
+    kill -0 "$pid" 2>/dev/null || continue
+    is_excluded "$(basename "$cwd")" && continue
+    tf=""
+    for f in "$dir"/projects/*/"$sid".jsonl; do
+      [[ -f "$f" ]] && tf="$f" && break
+    done
+    [[ -n "$tf" ]] || continue
+    out="$(jq -rR --argjson start "$1" --argjson now "$2" '
+      fromjson?
+      | select(type == "object" and .type == "user" and .isMeta != true)
+      | select((.message.content | type) == "string" and (.message.content | startswith("<") | not))
+      | select(.timestamp | type == "string")
+      | (.timestamp | sub("\\.[0-9]+"; "") | fromdateiso8601) as $t
+      | select($t >= $start and $t <= $now)
+      | "  \($t | localtime | strflocaltime("%Y-%m-%d %H:%M")) \(.message.content | gsub("[\r\n]"; " ") | .[0:200])"
+    ' "$tf" 2>/dev/null)" || {
+      echo "standup-gather: skipping unreadable transcript: $tf" >&2
+      continue
+    }
+    [[ -n "$out" ]] || continue
+    printf '%s %s\n%s\n' "$sid" "$cwd" "$out"
+  done < <(printf '%s\n' "${records[@]}" | LC_ALL=C sort -t "$(printf '\t')" -k2,2)
+}
+
 main() {
   local now today wday back end_epoch start_date start_epoch
 
@@ -243,6 +290,7 @@ main() {
   echo "window: $(iso_local "$start_epoch") $(iso_local "$end_epoch")"
   echo "config: channel=${CHANNEL:-none} exclude=$(join_exclude)"
   list_handoffs "$start_epoch" "$end_epoch"
+  list_sessions "$start_epoch" "$now"
 }
 
 main "$@"
