@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Stub herdr for tests. See tests/handoff/helpers.bash.
+set -euo pipefail
+
+[[ -z "${HERDR_STUB_FAIL:-}" ]] || exit 1
+if [[ "${1:-}" == "workspace" && "${2:-}" == "get" ]]; then
+  jq -cn --arg label "${HERDR_STUB_LABEL-}" '{result: {workspace: {label: $label}}}'
+  exit 0
+fi
+exit 1
