@@ -14,11 +14,18 @@ setup_env() {
   REPO="$BATS_TEST_TMPDIR/myrepo"
   mkdir -p "$REPO"
   git -C "$REPO" init -q -b feat/x
-  git -C "$REPO" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init
+  git -C "$REPO" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -q --allow-empty -m init
 }
 
-# touch_handoff <repo> <filename>: create an empty handoff file.
+# touch_handoff <filename>: create an empty handoff file in the flat root.
 touch_handoff() {
+  mkdir -p "$HANDOFF_ROOT"
+  : >"$HANDOFF_ROOT/$1"
+}
+
+# touch_legacy <repo> <filename>: create an empty handoff file in the old
+# one-folder-per-repo layout.
+touch_legacy() {
   mkdir -p "$HANDOFF_ROOT/$1"
   : >"$HANDOFF_ROOT/$1/$2"
 }

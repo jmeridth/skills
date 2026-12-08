@@ -13,10 +13,13 @@ A script does the deterministic work: topic resolution, slugging, file paths, an
 ```bash
 FIND=<skill base directory>/scripts/handoff-find
 "$FIND" topic                 # herdr workspace label, else git branch; exit 1 if neither
-"$FIND" write . <topic>       # path to write today (same-day file reused); creates the dir
-"$FIND" read . <topic>        # match on line 1, "older: <path>" after; exit 1 prints NONE + 3 newest
+"$FIND" write . <topic>       # path to write today (same-day file reused); creates the folder
+"$FIND" read . <topic>        # match on line 1, "older: <path>" after; exit 1 NONE + newest; exit 3 AMBIGUOUS + matches
 "$FIND" read .                # no topic: NONE + 3 newest, exit 1
+"$FIND" migrate [--apply]     # move old <repo>/ folder handoffs into the flat layout; dry run without --apply
 ```
+
+Every handoff lives in one flat folder as `YYYY-MM-DD--<repo>--<topic>.md`. Outside a git repository, `<repo>` is the current directory's name. `read` searches every repo: exact topic here, then exact topic elsewhere, then keyword here, then keyword elsewhere. A keyword match finds the topic as whole words, so `skip-draft` matches `feat-skip-draft-review`.
 
 ## 1. Parse arguments
 
@@ -56,7 +59,7 @@ Use the argument if one was given. Otherwise run `"$FIND" topic`.
 
 - Topic: <topic>
 - herdr workspace: <label, or omit the line outside herdr>
-- Branch: <branch>
+- Branch: <branch, or omit the line outside a git repository>
 - Session: <$CLAUDE_CODE_SESSION_ID>
 - Written: <ISO 8601 timestamp with offset, from `date -Iseconds`>
 
@@ -100,13 +103,17 @@ Last, print the path and this line. Do not ask a yes/no question:
 
 1. Run `"$FIND" read . "<topic>"`.
    - **Exit 0:** read the path on line 1. If there are `older:` lines, mention how many in one line.
-   - **Exit 1:** the first line is `NONE`. If more paths follow, list them numbered and ask which to read. If none follow, say there are no handoffs for this repo and stop.
+   - **Exit 1:** the first line is `NONE`. If more paths follow, list them numbered and ask which to read. If none follow, say there are no handoffs and stop.
    - **Exit 2:** report the error and stop.
+   - **Exit 3:** the first line is `AMBIGUOUS`. List the paths that follow, numbered, and ask which to read.
+   - If no handoff matches and the handoffs folder still has per-repo subfolders, tell the user to run `"$FIND" migrate` to see the plan, then `"$FIND" migrate --apply`.
 2. Check for drift against the handoff:
+   - The `<repo>` part of the file name, compared to the current repo. A handoff from another repo is drift: name the repo it came from.
    - The current branch, compared to the handoff's Branch.
    - `git status --short`, compared to the uncommitted changes listed under What changed. Uncommitted changes the handoff lists are expected, not drift.
    - `git log --oneline --since=<Written timestamp>` for commits made after the handoff.
    - Each path under Files involved still exists.
    - Whether the Next step already appears to be done.
+   - Outside a git repository, skip the branch, status and log checks.
 3. **No drift:** state the goal and next step in two lines, then start the next step.
 4. **Drift:** list what differs and stop. Don't continue until the user says how to proceed.
