@@ -1,8 +1,9 @@
 ---
 name: "Auto Labeler"
 on:
-  # pull_request_target is required to label PRs from forks; no PR code is checked out
-  pull_request_target:
+  # GitHub blocks pull_request_target on public repos by default. Fork PRs
+  # get a read-only token and will not be labeled; add the label by hand.
+  pull_request:
     types: [opened, reopened, edited, synchronize]
 
 permissions: {}

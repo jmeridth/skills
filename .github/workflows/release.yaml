@@ -2,8 +2,10 @@
 name: "Release"
 on:
   workflow_dispatch:
-  # pull_request_target runs from the base branch and never checks out PR code
-  pull_request_target:
+  # GitHub blocks pull_request_target on public repos by default. On merged
+  # same-repo PRs the token gets the write scopes below. Fork PRs get a
+  # read-only token, so release a merged fork PR with workflow_dispatch.
+  pull_request:
     types: [closed]
     branches: [main]
     # Release only when the installable plugin changes; CI and docs merges never release
