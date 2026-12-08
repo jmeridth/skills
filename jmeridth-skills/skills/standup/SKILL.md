@@ -34,7 +34,7 @@ The script always prints both handoff sections and the session prompts from the 
 ## 1. Parse arguments
 
 - `today` selects the today answer. Without it, write the yesterday answer.
-- `since <date>` passes `--since <date>` to the script. The date is `YYYY-MM-DD`.
+- `since <date>` passes `--since <date>` to the script. Pass the word after `since` even if it is not a `YYYY-MM-DD` date, so the script's exit 2 reports the error.
 - Ignore other words, and say so in one line: "Ignoring extra words: ...".
 
 ## 2. Gather
@@ -48,8 +48,10 @@ Run `"$GATHER"` with the flags from step 1.
 
 Read every handoff path whole. Handoff formats vary, so do not look for fixed sections.
 
-- **Yesterday answer:** the window handoffs supply the content. The today handoffs supply status only, such as a PR that merged this morning. Use session prompts to fill gaps.
-- **Today answer:** take open items and next steps from both handoff sections. Add what today's session prompts show is in progress.
+Session prompts span the window start to now, so split them by timestamp. Prompts dated before the window end (today 00:00, the second value on the `window` line) are yesterday's. Later prompts are today's. Never mix the two groups.
+
+- **Yesterday answer:** the window handoffs and the earlier prompts supply the content. The today handoffs and today's prompts supply status only, such as a PR that merged this morning. Never turn today's work into a yesterday bullet.
+- **Today answer:** take open items and next steps from both handoff sections. Add what today's prompts show is in progress. Ignore the earlier prompts except for context on open work.
 
 ## 4. Apply the exclude list
 
@@ -98,4 +100,4 @@ Read `channel` from the `config` line.
 
 ## 7. Finish
 
-Never send anything. End with one line saying where the draft is: "Draft is in Slack channel <id>." or "Draft is above, ready to paste."
+Never send anything. Never call `slack_send_message` or `slack_schedule_message`. End with one line saying where the draft is: "Draft is in Slack channel <id>." or "Draft is above, ready to paste."
