@@ -56,11 +56,11 @@ $HANDOFF_ROOT/2026-12-07--b--x.md" ]
 @test "exclude drops by repo or topic word" {
   printf 'standup:\n  exclude: [argo]\n' >"$STANDUP_CONFIG"
   mk 2026-12-07--argo--x.md 202612071000
-  mk 2026-12-07--mono--argo-fix.md 202612071000
-  mk 2026-12-07--mono--cargo.md 202612071000
+  mk 2026-12-07--app--argo-fix.md 202612071000
+  mk 2026-12-07--app--cargo.md 202612071000
   run "$SCRIPT"
   [ "$status" -eq 0 ]
-  [ "$(section 'handoffs (window)')" = "$HANDOFF_ROOT/2026-12-07--mono--cargo.md" ]
+  [ "$(section 'handoffs (window)')" = "$HANDOFF_ROOT/2026-12-07--app--cargo.md" ]
 }
 
 @test "non-standard filenames are listed and exclude matches the basename" {
@@ -101,4 +101,25 @@ $HANDOFF_ROOT/2026-12-07--b--x.md" ]
   [ "$status" -eq 0 ]
   [[ "$output" == *"== handoffs (window)"* ]]
   [[ "$output" == *"== handoffs (today)"* ]]
+}
+
+@test "exclude word with a hyphen matches consecutive tokens" {
+  printf 'standup:\n  exclude: [go-linear]\n' >"$STANDUP_CONFIG"
+  mk 2026-12-07--go-linear--x.md 202612071000
+  mk 2026-12-07--go--linear.md 202612071000
+  mk 2026-12-07--go--other.md 202612071000
+  mk 2026-12-07--app--golinear.md 202612071000
+  run "$SCRIPT"
+  [ "$status" -eq 0 ]
+  [ "$(section 'handoffs (window)')" = "$HANDOFF_ROOT/2026-12-07--app--golinear.md
+$HANDOFF_ROOT/2026-12-07--go--other.md" ]
+}
+
+@test "symlinks in the handoff root are not listed" {
+  mk 2026-12-07--app--real.md 202612071000
+  ln -s "$HANDOFF_ROOT/2026-12-07--app--real.md" "$HANDOFF_ROOT/link.md"
+  run "$SCRIPT"
+  [ "$status" -eq 0 ]
+  [ "$(section 'handoffs (window)')" = "$HANDOFF_ROOT/2026-12-07--app--real.md" ]
+  [ -z "$(section 'handoffs (today)')" ]
 }

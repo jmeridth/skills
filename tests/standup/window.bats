@@ -2,6 +2,8 @@
 
 load helpers
 
+bats_require_minimum_version 1.5.0
+
 setup() {
   setup_env
 }
@@ -81,4 +83,18 @@ setup() {
   run "$SCRIPT" --help
   [ "$status" -eq 0 ]
   [[ "$output" == *"Usage:"* ]]
+}
+
+@test "--since later than today exits 2" {
+  STANDUP_NOW=2026-12-08T09:00:00-06:00 run --separate-stderr "$SCRIPT" --since 2026-12-09
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"after today"* ]]
+}
+
+@test "--help shows the full output shape" {
+  run "$SCRIPT" --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"== handoffs (window)"* ]]
+  [[ "$output" == *"== handoffs (today)"* ]]
+  [[ "$output" == *"== sessions"* ]]
 }

@@ -12,9 +12,16 @@ Usage:
   standup-gather [--since YYYY-MM-DD]
   standup-gather --help
 
-Prints the reporting window and the standup config, all in local time:
+Prints, all in local time:
   window: <start> <end>
   config: channel=<id|none> exclude=<comma-joined words|none>
+  == handoffs (window)
+  <path>, one per handoff modified in the window
+  == handoffs (today)
+  <path>, one per handoff modified today
+  == sessions
+  <session id> <cwd>, one per open session with prompts
+    <YYYY-MM-DD HH:MM> <prompt>, indented, oldest first
 
 The window ends at today 00:00. It starts at yesterday 00:00, except on
 Monday, Saturday and Sunday, when it starts at the most recent Friday 00:00.
@@ -176,18 +183,25 @@ join_exclude() {
   fi
 }
 
-# is_excluded <name>: 0 when an exclude word equals a token of the name. The
-# name loses a trailing .md, then splits on non-alphanumerics, so "argo"
-# matches "mono--argo-fix" but not "cargo". Case-insensitive.
+# tokenize <text>: lowercase, split on non-alphanumerics, rejoin with single
+# spaces, so tokens can be matched on padded strings.
+tokenize() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -cs '[:alnum:]' ' ' |
+    sed -E 's/^ +//; s/ +$//'
+}
+
+# is_excluded <name>: 0 when an exclude word matches consecutive tokens of the
+# name. The name loses a trailing .md, then both sides split on
+# non-alphanumerics, so "argo" matches "app--argo-fix" but not "cargo", and
+# "go-linear" matches "x--go-linear--y". Case-insensitive.
 is_excluded() {
-  local name word tok
+  local name word
   [[ "${#EXCLUDE[@]}" -gt 0 ]] || return 1
-  name="$(printf '%s' "${1%.md}" | tr '[:upper:]' '[:lower:]' | tr -cs '[:alnum:]' ' ')"
+  name="$(tokenize "${1%.md}")"
   for word in "${EXCLUDE[@]}"; do
-    word="$(printf '%s' "$word" | tr '[:upper:]' '[:lower:]')"
-    for tok in $name; do
-      [[ "$tok" == "$word" ]] && return 0
-    done
+    word="$(tokenize "$word")"
+    [[ -n "$word" ]] || continue
+    [[ " $name " == *" $word "* ]] && return 0
   done
   return 1
 }
@@ -199,6 +213,7 @@ list_handoffs() {
   local in_window=() in_today=()
   if [[ -d "$root" ]]; then
     for f in "$root"/*; do
+      [[ -L "$f" ]] && continue
       [[ -f "$f" ]] || continue
       is_excluded "$(basename "$f")" && continue
       t="$(mtime "$f")"
@@ -248,12 +263,12 @@ list_sessions() {
     [[ -n "$tf" ]] || continue
     out="$(jq -rR --argjson start "$1" --argjson now "$2" '
       fromjson?
-      | select(type == "object" and .type == "user" and .isMeta != true)
+      | select(type == "object" and .type == "user" and .isMeta != true and .isCompactSummary != true)
       | select((.message.content | type) == "string" and (.message.content | startswith("<") | not))
       | select(.timestamp | type == "string")
-      | (.timestamp | sub("\\.[0-9]+"; "") | fromdateiso8601) as $t
+      | (try (.timestamp | sub("\\.[0-9]+"; "") | fromdateiso8601) catch empty) as $t
       | select($t >= $start and $t <= $now)
-      | "  \($t | localtime | strflocaltime("%Y-%m-%d %H:%M")) \(.message.content | gsub("[\r\n]"; " ") | .[0:200])"
+      | "  \($t | localtime | strflocaltime("%Y-%m-%d %H:%M")) \(.message.content | gsub("[[:cntrl:]]"; " ") | .[0:200])"
     ' "$tf" 2>/dev/null)" || {
       echo "standup-gather: skipping unreadable transcript: $tf" >&2
       continue
@@ -284,6 +299,9 @@ main() {
   start_date="${SINCE:-$(shift_date "$today" "$back")}"
   start_epoch="$(local_epoch "$start_date")"
   end_epoch="$(local_epoch "$today")"
+  if [[ "$start_epoch" -gt "$end_epoch" ]]; then
+    die_usage "--since $start_date is after today ($today)"
+  fi
 
   load_config
 
