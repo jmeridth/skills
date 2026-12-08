@@ -173,6 +173,49 @@ join_exclude() {
   fi
 }
 
+# is_excluded <name>: 0 when an exclude word equals a token of the name. The
+# name loses a trailing .md, then splits on non-alphanumerics, so "argo"
+# matches "mono--argo-fix" but not "cargo". Case-insensitive.
+is_excluded() {
+  local name word tok
+  [[ "${#EXCLUDE[@]}" -gt 0 ]] || return 1
+  name="$(printf '%s' "${1%.md}" | tr '[:upper:]' '[:lower:]' | tr -cs '[:alnum:]' ' ')"
+  for word in "${EXCLUDE[@]}"; do
+    word="$(printf '%s' "$word" | tr '[:upper:]' '[:lower:]')"
+    for tok in $name; do
+      [[ "$tok" == "$word" ]] && return 0
+    done
+  done
+  return 1
+}
+
+# list_handoffs <start epoch> <end epoch>: print the two handoff sections.
+# Window is start <= mtime < end. Today is mtime >= end. Top-level files only.
+list_handoffs() {
+  local root="${HANDOFF_ROOT:-$HOME/.claude/handoffs}" f t
+  local in_window=() in_today=()
+  if [[ -d "$root" ]]; then
+    for f in "$root"/*; do
+      [[ -f "$f" ]] || continue
+      is_excluded "$(basename "$f")" && continue
+      t="$(mtime "$f")"
+      if [[ "$t" -ge "$2" ]]; then
+        in_today+=("$f")
+      elif [[ "$t" -ge "$1" ]]; then
+        in_window+=("$f")
+      fi
+    done
+  fi
+  echo "== handoffs (window)"
+  if [[ "${#in_window[@]}" -gt 0 ]]; then
+    printf '%s\n' "${in_window[@]}" | LC_ALL=C sort
+  fi
+  echo "== handoffs (today)"
+  if [[ "${#in_today[@]}" -gt 0 ]]; then
+    printf '%s\n' "${in_today[@]}" | LC_ALL=C sort
+  fi
+}
+
 main() {
   local now today wday back end_epoch start_date start_epoch
 
@@ -199,6 +242,7 @@ main() {
 
   echo "window: $(iso_local "$start_epoch") $(iso_local "$end_epoch")"
   echo "config: channel=${CHANNEL:-none} exclude=$(join_exclude)"
+  list_handoffs "$start_epoch" "$end_epoch"
 }
 
 main "$@"
