@@ -1,0 +1,314 @@
+#!/usr/bin/env bash
+# Gather the raw material for the standup skill: the reporting window, the
+# standup config, handoffs, and prompts from open sessions.
+set -euo pipefail
+
+EX_USAGE=2
+EX_CONFIG=3
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  standup-gather [--since YYYY-MM-DD]
+  standup-gather --help
+
+Prints, all in local time:
+  window: <start> <end>
+  config: channel=<id|none> exclude=<comma-joined words|none>
+  == handoffs (window)
+  <path>, one per handoff modified in the window
+  == handoffs (today)
+  <path>, one per handoff modified today
+  == sessions
+  <session id> <cwd>, one per open session with prompts
+    <YYYY-MM-DD HH:MM> <prompt>, indented, oldest first
+
+The window ends at today 00:00. It starts at yesterday 00:00, except on
+Monday, Saturday and Sunday, when it starts at the most recent Friday 00:00.
+--since replaces the start with a date.
+
+The sessions section lists open Claude Code sessions (except the current one)
+with the prompts typed from the window start to now.
+
+Environment overrides:
+  HANDOFF_ROOT        default ~/.claude/handoffs
+  STANDUP_CLAUDE_DIR  default ~/.claude
+  STANDUP_CONFIG      default ~/.config/jmeridth-skills/config.yaml
+  STANDUP_NOW         ISO 8601 timestamp with offset, default now
+
+Exit codes: 0 success, 2 usage error, 3 config error.
+USAGE
+}
+
+die_usage() {
+  echo "standup-gather: $1" >&2
+  usage >&2
+  exit "$EX_USAGE"
+}
+
+config_fail() {
+  echo "standup-gather: config: $1" >&2
+  exit "$EX_CONFIG"
+}
+
+# GNU date accepts --version, BSD date does not. Detect once.
+if date --version >/dev/null 2>&1; then
+  IS_GNU=1
+else
+  IS_GNU=0
+fi
+
+# local_epoch <YYYY-MM-DD> [<HH:MM:SS>]: epoch of that local time, midnight by
+# default. Fails when the date does not parse.
+local_epoch() {
+  local when="${2:-00:00:00}"
+  if [[ "$IS_GNU" -eq 1 ]]; then
+    date -d "$1 $when" +%s
+  else
+    date -j -f "%Y-%m-%d %H:%M:%S" "$1 $when" +%s
+  fi
+}
+
+# mtime <path>: modification time as epoch seconds.
+mtime() {
+  if [[ "$IS_GNU" -eq 1 ]]; then
+    stat -c %Y "$1"
+  else
+    stat -f %m "$1"
+  fi
+}
+
+# fmt_epoch <epoch> <date format>: format an epoch in local time.
+fmt_epoch() {
+  if [[ "$IS_GNU" -eq 1 ]]; then
+    date -d "@$1" "+$2"
+  else
+    date -r "$1" "+$2"
+  fi
+}
+
+# iso_local <epoch>: YYYY-MM-DDTHH:MM:SS+HH:MM in local time.
+iso_local() {
+  local s
+  s="$(fmt_epoch "$1" '%Y-%m-%dT%H:%M:%S%z')"
+  echo "${s%??}:${s: -2}"
+}
+
+# now_epoch: epoch of STANDUP_NOW, or of the current time.
+now_epoch() {
+  local s="${STANDUP_NOW:-}"
+  if [[ -z "$s" ]]; then
+    date +%s
+    return 0
+  fi
+  # Normalize "Z" and "+HH:MM" to "+HHMM", and drop fractional seconds.
+  s="${s/%Z/+0000}"
+  s="$(echo "$s" | sed -E 's/\.[0-9]+//; s/([+-][0-9]{2}):([0-9]{2})$/\1\2/')"
+  if [[ "$IS_GNU" -eq 1 ]]; then
+    date -d "$s" +%s
+  else
+    date -j -f "%Y-%m-%dT%H:%M:%S%z" "$s" +%s
+  fi
+}
+
+# shift_date <YYYY-MM-DD> <days back>: the date that many days earlier. Works
+# from noon so a daylight saving change cannot move the result a day.
+shift_date() {
+  local noon
+  noon="$(local_epoch "$1" 12:00:00)"
+  fmt_epoch "$((noon - $2 * 86400))" '%Y-%m-%d'
+}
+
+require_yq() {
+  local version
+  version=$(yq --version 2>&1 || true)
+  if [[ "$version" != *mikefarah* || "$version" != *"version v4"* ]]; then
+    config_fail "needs mikefarah yq v4 (found: ${version:-no yq on PATH})"
+  fi
+}
+
+SINCE=""
+CHANNEL=""
+EXCLUDE=()
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --since)
+        [[ $# -ge 2 ]] || die_usage "--since needs a YYYY-MM-DD date"
+        SINCE="$2"
+        shift 2
+        ;;
+      *)
+        die_usage "unknown argument: $1"
+        ;;
+    esac
+  done
+}
+
+# valid_date <YYYY-MM-DD>: a real calendar date. BSD date rolls 02-30 over, so
+# check that the date survives a round trip.
+valid_date() {
+  local e
+  [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 1
+  e="$(local_epoch "$1" 12:00:00 2>/dev/null)" || return 1
+  [[ "$(fmt_epoch "$e" '%Y-%m-%d')" == "$1" ]]
+}
+
+# load_config: set CHANNEL and EXCLUDE from the standup section.
+load_config() {
+  local path="${STANDUP_CONFIG:-$HOME/.config/jmeridth-skills/config.yaml}" word
+  [[ -f "$path" ]] || return 0
+  require_yq
+  CHANNEL="$(yq '.standup.slack.channel // ""' "$path" 2>/dev/null)" ||
+    config_fail "invalid YAML in $path"
+  [[ "$(yq '(.standup.exclude // []) | tag' "$path" 2>/dev/null)" == "!!seq" ]] ||
+    config_fail "standup.exclude must be a list in $path"
+  while IFS= read -r word; do
+    [[ -n "$word" ]] && EXCLUDE+=("$word")
+  done < <(yq '(.standup.exclude // []) | .[]' "$path" 2>/dev/null)
+  return 0
+}
+
+join_exclude() {
+  local IFS=,
+  if [[ "${#EXCLUDE[@]}" -eq 0 ]]; then
+    echo none
+  else
+    echo "${EXCLUDE[*]}"
+  fi
+}
+
+# tokenize <text>: lowercase, split on non-alphanumerics, rejoin with single
+# spaces, so tokens can be matched on padded strings.
+tokenize() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -cs '[:alnum:]' ' ' |
+    sed -E 's/^ +//; s/ +$//'
+}
+
+# is_excluded <name>: 0 when an exclude word matches consecutive tokens of the
+# name. The name loses a trailing .md, then both sides split on
+# non-alphanumerics, so "argo" matches "app--argo-fix" but not "cargo", and
+# "go-linear" matches "x--go-linear--y". Case-insensitive.
+is_excluded() {
+  local name word
+  [[ "${#EXCLUDE[@]}" -gt 0 ]] || return 1
+  name="$(tokenize "${1%.md}")"
+  for word in "${EXCLUDE[@]}"; do
+    word="$(tokenize "$word")"
+    [[ -n "$word" ]] || continue
+    [[ " $name " == *" $word "* ]] && return 0
+  done
+  return 1
+}
+
+# list_handoffs <start epoch> <end epoch>: print the two handoff sections.
+# Window is start <= mtime < end. Today is mtime >= end. Top-level files only.
+list_handoffs() {
+  local root="${HANDOFF_ROOT:-$HOME/.claude/handoffs}" f t
+  local in_window=() in_today=()
+  if [[ -d "$root" ]]; then
+    for f in "$root"/*; do
+      [[ -L "$f" ]] && continue
+      [[ -f "$f" ]] || continue
+      is_excluded "$(basename "$f")" && continue
+      t="$(mtime "$f")"
+      if [[ "$t" -ge "$2" ]]; then
+        in_today+=("$f")
+      elif [[ "$t" -ge "$1" ]]; then
+        in_window+=("$f")
+      fi
+    done
+  fi
+  echo "== handoffs (window)"
+  if [[ "${#in_window[@]}" -gt 0 ]]; then
+    printf '%s\n' "${in_window[@]}" | LC_ALL=C sort
+  fi
+  echo "== handoffs (today)"
+  if [[ "${#in_today[@]}" -gt 0 ]]; then
+    printf '%s\n' "${in_today[@]}" | LC_ALL=C sort
+  fi
+}
+
+# list_sessions <start epoch> <now epoch>: print the sessions section. Lists
+# live Claude Code sessions (not this one) with the prompts typed from start
+# to now, oldest first. Problem sessions print a note to stderr and are skipped.
+list_sessions() {
+  local dir="${STANDUP_CLAUDE_DIR:-$HOME/.claude}" f info pid sid cwd tf out
+  local records=()
+  echo "== sessions"
+  [[ -d "$dir/sessions" ]] || return 0
+  for f in "$dir"/sessions/*.json; do
+    [[ -f "$f" ]] || continue
+    if ! info="$(jq -r '[.pid, .sessionId, .cwd] | @tsv' "$f" 2>/dev/null)" || [[ -z "$info" ]]; then
+      echo "standup-gather: skipping unreadable session file: $f" >&2
+      continue
+    fi
+    records+=("$info")
+  done
+  [[ "${#records[@]}" -gt 0 ]] || return 0
+  while IFS=$'\t' read -r pid sid cwd; do
+    [[ "$pid" =~ ^[0-9]+$ && -n "$sid" ]] || continue
+    [[ "$sid" != "${CLAUDE_CODE_SESSION_ID:-}" ]] || continue
+    kill -0 "$pid" 2>/dev/null || continue
+    is_excluded "$(basename "$cwd")" && continue
+    tf=""
+    for f in "$dir"/projects/*/"$sid".jsonl; do
+      [[ -f "$f" ]] && tf="$f" && break
+    done
+    [[ -n "$tf" ]] || continue
+    out="$(jq -rR --argjson start "$1" --argjson now "$2" '
+      fromjson?
+      | select(type == "object" and .type == "user" and .isMeta != true and .isCompactSummary != true)
+      | select((.message.content | type) == "string" and (.message.content | startswith("<") | not))
+      | select(.timestamp | type == "string")
+      | (try (.timestamp | sub("\\.[0-9]+"; "") | fromdateiso8601) catch empty) as $t
+      | select($t >= $start and $t <= $now)
+      | "  \($t | localtime | strflocaltime("%Y-%m-%d %H:%M")) \(.message.content | gsub("[[:cntrl:]]"; " ") | .[0:200])"
+    ' "$tf" 2>/dev/null)" || {
+      echo "standup-gather: skipping unreadable transcript: $tf" >&2
+      continue
+    }
+    [[ -n "$out" ]] || continue
+    printf '%s %s\n%s\n' "$sid" "$cwd" "$out"
+  done < <(printf '%s\n' "${records[@]}" | LC_ALL=C sort -t "$(printf '\t')" -k2,2)
+}
+
+main() {
+  local now today wday back end_epoch start_date start_epoch
+
+  parse_args "$@"
+  if [[ -n "$SINCE" ]]; then
+    valid_date "$SINCE" || die_usage "--since needs a valid YYYY-MM-DD date: $SINCE"
+  fi
+
+  now="$(now_epoch)" || die_usage "cannot parse STANDUP_NOW: ${STANDUP_NOW:-}"
+  today="$(fmt_epoch "$now" '%Y-%m-%d')"
+  wday="$(fmt_epoch "$now" '%u')"
+
+  case "$wday" in
+    1) back=3 ;;
+    6) back=1 ;;
+    7) back=2 ;;
+    *) back=1 ;;
+  esac
+  start_date="${SINCE:-$(shift_date "$today" "$back")}"
+  start_epoch="$(local_epoch "$start_date")"
+  end_epoch="$(local_epoch "$today")"
+  if [[ "$start_epoch" -gt "$end_epoch" ]]; then
+    die_usage "--since $start_date is after today ($today)"
+  fi
+
+  load_config
+
+  echo "window: $(iso_local "$start_epoch") $(iso_local "$end_epoch")"
+  echo "config: channel=${CHANNEL:-none} exclude=$(join_exclude)"
+  list_handoffs "$start_epoch" "$end_epoch"
+  list_sessions "$start_epoch" "$now"
+}
+
+main "$@"
