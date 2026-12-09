@@ -46,12 +46,18 @@ rv() { jq -cn --arg l "$1" --arg t "$2" --arg s "$3" --arg b "${4-looks good}" -
 cm() { jq -cn --arg l "$1" --arg t "$2" '{committedDate: $t, authors: [{login: $l}]}'; }
 th() { jq -cn --argjson r "$1" --arg l "$2" --arg t "$3" --arg a "${4:-NONE}" '{isResolved: $r, comments: {nodes: [{author: {login: $l}, authorAssociation: $a, createdAt: $t}]}}'; }
 
-# view <n> <comments> <reviews> <commits> [head-sha]: write pr_view__<n>.json.
-# The head SHA defaults to sha<n>.
+# view <n> <comments> <reviews> <commits> [head-sha] [files-json]: write
+# pr_view__<n>.json. The head SHA defaults to sha<n>; files is an array of paths.
 view() {
   jq -cn --argjson c "$2" --argjson r "$3" --argjson m "$4" --arg h "${5:-sha$1}" \
-    '{comments: $c, reviews: $r, commits: $m, headRefOid: $h}' \
+    --argjson f "${6:-[]}" \
+    '{comments: $c, reviews: $r, commits: $m, headRefOid: $h, files: [$f[] | {path: .}]}' \
     >"$GH_STUB_DIR/pr_view__$1.json"
+}
+# awaiting <repo-slug> <head-sha> <run-ids-json>: CI runs waiting for approval.
+awaiting() {
+  jq -cn --argjson ids "$3" '{workflow_runs: [$ids[] | {id: .}]}' \
+    >"$GH_STUB_DIR/api_repos_$1_actions_runs_head_sha_$2_status_action_required.json"
 }
 threads() {
   jq -cn --argjson n "$2" '{data: {repository: {pullRequest: {reviewThreads: {nodes: $n}}}}}' \

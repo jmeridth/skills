@@ -170,3 +170,52 @@ field() { jq -r --argjson n "$1" --arg f "$2" '.prs[] | select(.number == $n) | 
   [ "$status" -eq 1 ]
   [[ "$stderr" == *"memo"* ]]
 }
+
+@test "rows list CI runs waiting for approval and the risky paths the PR touches" {
+  pr 3 carol
+  publish
+  view 3 "[]" "[]" "[$(cm carol 2026-10-25T00:00:00Z)]" sha3 '[".github/workflows/ci.yaml", "Makefile", "cmd/a.go", "test/x.sh", "go.mod", "README.md"]'
+  awaiting o_r sha3 '[101, 102]'
+  run_repo
+  [ "$(jq -c '.prs[0].ci_awaiting' <<<"$output")" = "[101,102]" ]
+  [ "$(jq -c '.prs[0].ci_risk_paths' <<<"$output")" = '[".github/workflows/ci.yaml","Makefile","test/x.sh","go.mod"]' ]
+}
+
+@test "no CI runs waiting gives an empty list and no risky paths" {
+  pr 3 carol
+  publish
+  view 3 "[]" "[]" "[$(cm carol 2026-10-25T00:00:00Z)]" sha3 '["cmd/a.go"]'
+  run_repo
+  [ "$(jq -c '.prs[0].ci_awaiting' <<<"$output")" = "[]" ]
+  [ "$(jq -c '.prs[0].ci_risk_paths' <<<"$output")" = "[]" ]
+}
+
+@test "my own PRs skip the CI approval lookup" {
+  pr 1 me
+  publish
+  view 1 "[$(c bob 2026-10-25T00:00:00Z)]" "[]" "[$(cm me 2026-10-20T00:00:00Z)]"
+  awaiting o_r sha1 '[7]'
+  run_repo
+  [ "$(jq -c '.prs[0].ci_awaiting' <<<"$output")" = "[]" ]
+  ! grep -q 'actions/runs' "$GH_STUB_DIR/calls.log"
+}
+
+@test "a recorded ci scan at the same head marks ci_scanned without touching the review entry" {
+  pr 3 carol
+  publish
+  view 3 "[]" "[]" "[$(cm carol 2026-10-25T00:00:00Z)]" abc
+  "$SCRIPT" --state "$STATE" --record 'o/r#3' review abc
+  "$SCRIPT" --state "$STATE" --record 'o/r#3' ci abc
+  run_repo
+  [ "$(field 3 ci_scanned)" = "true" ]
+  [ "$(field 3 acted)" = "true" ]
+}
+
+@test "a ci scan recorded at an older head does not count" {
+  pr 3 carol
+  publish
+  view 3 "[]" "[]" "[$(cm carol 2026-10-25T00:00:00Z)]" new
+  "$SCRIPT" --state "$STATE" --record 'o/r#3' ci old
+  run_repo
+  [ "$(field 3 ci_scanned)" = "false" ]
+}

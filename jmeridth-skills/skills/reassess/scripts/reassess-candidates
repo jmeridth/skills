@@ -31,8 +31,10 @@ never auto-runs again until the head moves.
 --max-auto caps how many rows get auto: true in one run, in sort order.
 Default 5. Rows past the cap are counted in "deferred".
 
---record writes ACTION (review or comments) at HEAD_SHA for one PR to the
-memo and prunes entries older than 30 days. It needs no gh auth.
+--record writes ACTION (review, comments, or ci) at HEAD_SHA for one PR to
+the memo and prunes entries older than 30 days. It needs no gh auth. A ci
+entry marks the PR's diff as scanned for CI safety at that head; it is kept
+apart from the review or comments entry.
 
 Exit codes: 1 generic, 2 config error, 3 rate limit, 4 gh not authenticated.
 USAGE
@@ -260,7 +262,15 @@ classify_pr() {
   number=$(jq -r .number <<<"$pr")
   owner=${repo%%/*}
   name=${repo#*/}
-  view=$(run_gh pr view "$number" --repo "$repo" --json comments,reviews,commits,headRefOid) || return $?
+  view=$(run_gh pr view "$number" --repo "$repo" --json comments,reviews,commits,headRefOid,files) || return $?
+  # CI runs from forks can wait for maintainer approval. Look them up for
+  # other people's PRs only.
+  local sha runs awaiting='[]'
+  sha=$(jq -r '.headRefOid // empty' <<<"$view")
+  if [[ -n "$sha" && "$(jq -r .author <<<"$pr")" != "$LOGIN" ]]; then
+    runs=$(run_gh api "repos/$repo/actions/runs?head_sha=$sha&status=action_required") || return $?
+    awaiting=$(jq -c 'if type == "object" then [.workflow_runs[]?.id] else [] end' <<<"$runs") || return 1
+  fi
   threads=$(run_gh api graphql -f query="$THREADS_QUERY" -f owner="$owner" -f repo="$name" \
     -F number="$number") || return $?
   checks='{"state": "skipped", "items": []}'
@@ -287,7 +297,8 @@ classify_pr() {
   # shellcheck disable=SC2016 # all $names below are jq variables
   jq -cn --argjson pr "$pr" --slurpfile v <(printf '%s' "$view") \
     --slurpfile t <(printf '%s' "$threads") \
-    --argjson checks "$checks" --arg login "$LOGIN" --arg now "$now" '
+    --argjson checks "$checks" --arg login "$LOGIN" --arg now "$now" \
+    --argjson awaiting "$awaiting" --arg risk_re "$CI_RISK_RE" '
     def isbot: endswith("[bot]");
     def latest: if length == 0 then null else max end;
     def secs: fromdateiso8601;
@@ -355,6 +366,8 @@ classify_pr() {
         isDraft: $pr.isDraft, updatedAt: $pr.updatedAt, roles: $pr.roles,
         bucket: $bucket, draft_candidate: $draftable, maintainer_wait: $wait,
         head_sha: ($v[0].headRefOid // null), action: $action,
+        ci_awaiting: $awaiting,
+        ci_risk_paths: [$v[0].files[]?.path | select(test($risk_re))],
         reasons: (
           (if $bucket == "A" then
              ["new feedback from " + ([$others[] | select(.at > ($my_activity // "")) | .who] | unique | join(", "))]
@@ -408,6 +421,10 @@ classify_all() {
 }
 
 AUTO_ACTIONS='["review", "comments"]'
+RECORD_ACTIONS='["review", "comments", "ci"]'
+# Paths that run as CI or build code, or change what CI trusts. A PR touching
+# any of them needs its diff read before its waiting CI runs are approved.
+CI_RISK_RE='^\.github/|(^|/)Makefile$|\.(sh|bash)$|(^|/)go\.(mod|sum)$|(^|/)Dockerfile|(^|/)\.goreleaser|(^|/)scripts?/'
 
 # load_memo <path>: print the memo object, {} when the file does not exist.
 load_memo() {
@@ -430,9 +447,12 @@ apply_memo() {
   jq -c --argjson memo "$2" --argjson max "$3" --argjson auto_actions "$AUTO_ACTIONS" '
     ($memo | with_entries(.key |= ascii_downcase)) as $m
     | map(. as $p
-          | ($m[($p.repo | ascii_downcase) + "#" + ($p.number | tostring)]) as $e
+          | (($p.repo | ascii_downcase) + "#" + ($p.number | tostring)) as $k
+          | ($m[$k]) as $e
+          | ($m[$k + "/ci"]) as $ci
           | .acted = ($e != null and $p.head_sha != null
-                      and $e.head_sha == $p.head_sha and $e.action == $p.action))
+                      and $e.head_sha == $p.head_sha and $e.action == $p.action)
+          | .ci_scanned = ($ci != null and $p.head_sha != null and $ci.head_sha == $p.head_sha))
     | reduce range(0; length) as $i ({prs: ., n: 0, deferred: 0};
         .prs[$i] as $p
         | (($auto_actions | index($p.action)) != null and ($p.acted | not)) as $eligible
@@ -449,8 +469,8 @@ record_action() {
     echo "--record expects OWNER/REPO#N, got: $key" >&2
     return "$EX_GENERIC"
   fi
-  if ! jq -e --arg a "$action" 'index($a) != null' >/dev/null <<<"$AUTO_ACTIONS"; then
-    echo "--record action must be review or comments, got: $action" >&2
+  if ! jq -e --arg a "$action" 'index($a) != null' >/dev/null <<<"$RECORD_ACTIONS"; then
+    echo "--record action must be review, comments, or ci, got: $action" >&2
     return "$EX_GENERIC"
   fi
   if [[ ! "$sha" =~ ^[0-9A-Za-z]+$ ]]; then
@@ -458,6 +478,7 @@ record_action() {
     return "$EX_GENERIC"
   fi
   memo=$(load_memo "$state") || return $?
+  [[ "$action" == "ci" ]] && key="$key/ci"
   mkdir -p "$(dirname "$state")"
   tmp=$(mktemp "$state.XXXXXX")
   # shellcheck disable=SC2016 # $k, $a, $h, $now are jq variables

@@ -58,6 +58,7 @@ Output:
   "prs": [{"repo": "", "number": 0, "title": "", "author": "", "bucket": "A|B|C|null",
            "isDraft": false, "draft_candidate": false, "maintainer_wait": false,
            "head_sha": "", "action": "comments|review|wait|draft", "acted": false, "auto": false,
+           "ci_awaiting": [0], "ci_risk_paths": [], "ci_scanned": false,
            "reasons": [], "roles": [], "updatedAt": "", "clone_path": "or null",
            "raw": {"last_other_activity": "", "my_last_activity": "", "my_last_review": "",
                    "my_last_touch": "", "head_commit": "",
@@ -83,6 +84,9 @@ What the buckets mean (the script applies these; use them to explain, not to rec
 - **Closed**: a PR I reviewed or commented on that merged or closed inside the window, newest first. It is never a row and never takes an action. A PR reopened since then is left out, since the open searches report it
 - **`action`** is the recommended action: `comments` for A, `review` for B and C, `wait` for a C row with `maintainer_wait`, `draft` for a draft candidate with no bucket
 - **`acted`**: the memo holds this row's action at its current head SHA
+- **`ci_awaiting`**: IDs of CI runs at the head SHA that wait for maintainer approval (fork PRs). Always empty on my own PRs
+- **`ci_risk_paths`**: changed files that run as CI or build code or change what CI trusts (`.github/`, Makefiles, shell scripts, `go.mod`/`go.sum`, Dockerfiles, GoReleaser config, `scripts/`)
+- **`ci_scanned`**: the memo holds a CI-safety scan of this PR at its current head SHA
 - **`auto`**: run this row's action now without asking. Only `review` and `comments` rows that are not `acted` qualify, up to the cap. `draft` and `wait` rows are never `auto`
 
 ### 3. Apply judgment
@@ -131,6 +135,25 @@ Right after the report, start every row with `auto: true`. Do not wait for an an
 - When a background review returns, act on it with the `review` skill's own rules. Its "show me the draft before posting" gate and its `needs-decision` gates are operator pings, batched as described below
 - If a background review returns a different head SHA than the row's, record the new SHA so the next run does not redo it
 
+#### Approve waiting CI runs
+
+Fork PRs need a maintainer to approve their CI runs, and a review is only half done without that runtime evidence. For every row with a non-empty `ci_awaiting` and `ci_scanned: false`, decide whether the diff is a security risk to run in CI, then approve the runs if it is not. Use the `pull_request` trigger's guarantees (read-only token, no secrets) as context, not as a reason to skip the read.
+
+- **Who reads the diff.** For a row that is also starting a `review`, ask its orchestrator to return a `ci_safety` verdict (SAFE or RISK, with file:line for RISK) in its report. For every other row, send all of them to one background subagent in one batch. It reads each full diff with `gh pr diff` and never checks out or runs PR code
+- **RISK** means the diff does any of these: modifies `.github/`; adds network calls to new hosts; reads, prints or sends tokens or secrets beyond existing behavior; adds `curl | sh`, encoded or binary payloads, or new dependencies or `replace` directives; starts background or unrelated processes; writes outside the repo and temp dirs; or makes a Makefile or script run new commands in CI. A row with `ci_risk_paths` needs the reader to clear each listed path by name
+- **SAFE**: approve every run, one ID per line, and only if the head has not moved since the scan:
+
+  ```bash
+  [ "$(gh pr view N --repo owner/repo --json headRefOid -q .headRefOid)" = "<head_sha>" ] &&
+  gh api "repos/owner/repo/actions/runs?head_sha=<head_sha>&status=action_required" -q '.workflow_runs[].id' |
+    while read -r id; do gh api -X POST "repos/owner/repo/actions/runs/$id/approve" >/dev/null; done
+  ```
+
+  Never loop over an unquoted `$ids` variable. zsh does not word-split it, and the whole list becomes one bad URL
+- **RISK**: approve nothing and ping the operator with the file:line and what it does
+- Record the scan either way, so the next run does not read the same diff again: `"$SCRIPT" --record owner/repo#N ci <head_sha>`. A new push clears it
+- If an approval call is refused (permissions or an auto-mode check), stop approving for that PR and ping the operator. Do not retry another way
+
 The user can still answer with row numbers at any time. Actions the user can give:
 
 | Action | What it does |
@@ -164,6 +187,7 @@ Ping only when blocked, and batch every ping from one run into a single message.
 - A review produced comment drafts to post. Show them all together, grouped by PR
 - A review returned `needs-decision` (a "should we do this?" answer of no or unclear, or a maintainer wait)
 - A `draft` row: moving someone else's PR to draft needs per-PR approval
+- A CI-safety scan returned RISK, or a CI approval call was refused
 - The script exited non-zero (config, rate limit, auth, or other failure)
 - A `pr-comments` run needs a decision its own skill says to hand back
 
@@ -172,7 +196,7 @@ Everything else is not a ping: clean reviews with no findings, acted rows, wait 
 ### Rules
 
 - Steps 1-4 never post, commit, or resolve threads. Their only writes are the script's clone sync (fetch plus fast-forward of clean default-branch clones) and the memo
-- Auto mode never posts, approves, requests changes, resolves threads or drafts a PR. Those stay behind the `review` and `pr-comments` gates or need a row number with `draft`
+- Auto mode never posts, approves PRs, requests changes, resolves threads or drafts a PR. The one approval it gives on its own is for waiting CI runs on a diff scanned as SAFE at its current head. Those stay behind the `review` and `pr-comments` gates or need a row number with `draft`
 - Never edit the memo by hand. Use `--record`
 - Always use the authenticated login (the script reads it from `gh api user`), never assume the username
 - **Fresh queries every invocation**: run the script again on every invocation. Never carry forward bucket assignments or "unchanged since" judgments from an earlier run in the same session; human activity between runs (an approval, a review, a push) is exactly what this workflow exists to catch. Audit: a run whose transcript reuses a prior run's table without re-running the script is invalid
