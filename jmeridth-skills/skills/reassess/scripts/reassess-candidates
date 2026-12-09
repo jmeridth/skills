@@ -344,7 +344,12 @@ classify_pr() {
        | unique) as $mentioners
     | (($pr.roles | index("review-requested")) != null and ($mentioners | length) > 0) as $asked
     | ($last_maint != null and ($now | secs) - ($quiet_since | secs) < 259200) as $recent
-    | ($my_review != null and ($now | secs) - ($my_review | secs) >= 604800
+    | ([$ev[] | select(.who == $login and .kind == "review")] | sort_by(.at) | last | .state)
+      as $my_review_state
+    # An approval leaves nothing for the author to answer, so silence after it
+    # is not staleness.
+    | ($my_review != null and $my_review_state != "APPROVED"
+       and ($now | secs) - ($my_review | secs) >= 604800
        and ($author_last == null or $author_last < $my_review)) as $stale
     | ([$checks.items[] | select(.bucket == "fail") | .name]) as $failing
     | ($mine | not) as $theirs

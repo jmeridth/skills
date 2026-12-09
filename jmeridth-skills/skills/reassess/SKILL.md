@@ -80,7 +80,7 @@ What the buckets mean (the script applies these; use them to explain, not to rec
 - **Maintainer wait** (`maintainer_wait: true`) is a flag on bucket C rows: another maintainer (a non-bot `MEMBER`, `OWNER`, or `COLLABORATOR` who is neither me nor the author) has commented, reviewed, or left an inline comment (approvals and resolved threads do not count), and the later of their last engagement and the author's last activity is under 3 days old. The author gets 3 days to respond before I pile on. The row keeps its bucket and its place in the sort, and `reasons` says who engaged or when the author was last active
 - The wait does not apply when the PR requests my review and another maintainer @-mentioned me in a comment or review. `reasons` then names who asked
 - Bucket B rows are never gated. When another maintainer has engaged, `reasons` notes it
-- **Draft candidate** is a flag, not a bucket: required checks failing, or no author activity 7+ days after my review. It never applies to my PRs or drafts
+- **Draft candidate** is a flag, not a bucket: required checks failing, or no author activity 7+ days after my review. A review of mine that approved the PR never counts. It never applies to my PRs or drafts
 - **Closed**: a PR I reviewed or commented on that merged or closed inside the window, newest first. It is never a row and never takes an action. A PR reopened since then is left out, since the open searches report it
 - **`action`** is the recommended action: `comments` for A, `review` for B and C, `wait` for a C row with `maintainer_wait`, `draft` for a draft candidate with no bucket
 - **`acted`**: the memo holds this row's action at its current head SHA
