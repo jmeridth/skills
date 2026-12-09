@@ -197,7 +197,7 @@ field() { jq -r --argjson n "$1" --arg f "$2" '.prs[] | select(.number == $n) | 
   awaiting o_r sha1 '[7]'
   run_repo
   [ "$(jq -c '.prs[0].ci_awaiting' <<<"$output")" = "[]" ]
-  ! grep -q 'actions/runs' "$GH_STUB_DIR/calls.log"
+  run ! grep -q 'actions/runs' "$GH_STUB_DIR/calls.log"
 }
 
 @test "a recorded ci scan at the same head marks ci_scanned without touching the review entry" {
