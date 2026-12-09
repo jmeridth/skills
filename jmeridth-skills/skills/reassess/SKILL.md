@@ -6,7 +6,7 @@ argument-hint: [owner/repo | refresh]
 
 ## Reassess Workflow
 
-When invoked, follow this workflow automatically. It runs unattended: it reports, launches the recommended `review` and `comments` work in background subagents, and pings the operator only when it is blocked (see "When to ping the operator"). Nothing it does posts to GitHub on its own. The `review` and `pr-comments` skills keep their own gates for posting, and those gates are where the operator gets pinged.
+When invoked, follow this workflow automatically. It runs unattended: it reports, launches the recommended `review` and `comments` work in background subagents, and pings the operator only when it is blocked (see "When to ping the operator"). Review comments post on their own through the `review` skill. Approving PRs, requesting changes and drafting other people's PRs still need the operator.
 
 The only writes before step 5 are the script's clone sync (a `git fetch` and a fast-forward of clean clones on their default branch, details in step 2) and the memo of actions taken (step 5).
 
@@ -132,7 +132,7 @@ Right after the report, start every row with `auto: true`. Do not wait for an an
 
 - `review` rows: invoke the `review` skill with the repo and number. Bucket B: tell it to focus on the delta since `raw.my_last_touch`. Bucket C: a full review. Launch every orchestrator in one message, in the background, so they run concurrently
 - `comments` rows: invoke the `pr-comments` skill with the repo and number. It runs in the main context
-- When a background review returns, act on it with the `review` skill's own rules. Its "show me the draft before posting" gate and its `needs-decision` gates are operator pings, batched as described below
+- When a background review returns, act on it with the `review` skill's own rules. It posts its comments on its own. Its `needs-decision` gates are operator pings, batched as described below
 - If a background review returns a different head SHA than the row's, record the new SHA so the next run does not redo it
 
 #### Approve waiting CI runs
@@ -184,7 +184,6 @@ When several rows get `review`, the `review` skill can run them concurrently in 
 
 Ping only when blocked, and batch every ping from one run into a single message. Blocked means one of:
 
-- A review produced comment drafts to post. Show them all together, grouped by PR
 - A review returned `needs-decision` (a "should we do this?" answer of no or unclear, or a maintainer wait)
 - A `draft` row: moving someone else's PR to draft needs per-PR approval
 - A CI-safety scan returned RISK, or a CI approval call was refused
@@ -196,7 +195,7 @@ Everything else is not a ping: clean reviews with no findings, acted rows, wait 
 ### Rules
 
 - Steps 1-4 never post, commit, or resolve threads. Their only writes are the script's clone sync (fetch plus fast-forward of clean default-branch clones) and the memo
-- Auto mode never posts, approves PRs, requests changes, resolves threads or drafts a PR. The one approval it gives on its own is for waiting CI runs on a diff scanned as SAFE at its current head. Those stay behind the `review` and `pr-comments` gates or need a row number with `draft`
+- Auto mode never approves PRs, requests changes, resolves threads or drafts a PR. Those stay behind the `review` and `pr-comments` gates or need a row number with `draft`. On its own it only posts review comments through the `review` skill and approves waiting CI runs on a diff scanned as SAFE at its current head
 - Never edit the memo by hand. Use `--record`
 - Always use the authenticated login (the script reads it from `gh api user`), never assume the username
 - **Fresh queries every invocation**: run the script again on every invocation. Never carry forward bucket assignments or "unchanged since" judgments from an earlier run in the same session; human activity between runs (an approval, a review, a push) is exactly what this workflow exists to catch. Audit: a run whose transcript reuses a prior run's table without re-running the script is invalid

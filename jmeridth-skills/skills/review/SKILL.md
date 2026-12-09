@@ -20,7 +20,7 @@ Delegate every review to its own orchestrator subagent so the main context stays
   - Another maintainer is waiting on the author (see "Wait on the author when another maintainer is engaged").
 - **Return a structured report, not prose.** Fields: `status` (`done` or `needs-decision`), head SHA, tier and exact model IDs that ran, the "should we do this?" answer, other reviewers and their mode (complement, defer, coordinate), and findings. Each finding carries file, new-side line derived from the diff, severity, `Verified` or `Observation`, claim, and evidence. Couldn't-confirm items go in their own list. Re-check PR state, head SHA, and reviews right before returning, and put any change (merged, closed, new head, new approval) at the top of the report.
 - **Fallback.** If the orchestrator has no Agent tool and cannot spawn reviewers, it says so in the report and runs the passes itself in sequence. Tell me the review had less model diversity than the tier calls for.
-- **Main context keeps the rest.** It humanizes comments, shows me drafts, and posts after I approve. Subagents never draft in my voice, post, approve, or resolve threads.
+- **Main context keeps the rest.** It humanizes comments and posts them. Subagents never draft in my voice, post, approve, or resolve threads.
 
 ### Pull latest first (mandatory)
 
@@ -140,7 +140,8 @@ Never duplicate a concern another reviewer already raised, and never post a verd
 
 ### What to focus on
 
-- **Correctness over style** - only report bugs, logic errors, security issues, race conditions, type mismatches, and missing edge cases. Do not flag style, formatting, naming conventions, or subjective preferences.
+- **Correctness over style** - report bugs, logic errors, security issues, race conditions, type mismatches, and missing edge cases. Do not flag style, formatting, naming conventions, or subjective preferences.
+- **No hacks** - the code must stay clean, understandable, and in line with good practice. Report, at medium severity, workarounds that lean on undocumented or internal behavior (for example `unsafe` reads of runtime layouts, reflection on private fields, string-matching error messages), copies of logic or schemas that another layer owns, special cases bolted on instead of fixing the cause, and code a reader cannot follow without the PR description. Name the cleaner approach when one exists. This is a maintainability finding, not a style nit.
 - **Check whether the author has addressed existing review feedback** - read through all review threads and comments before reporting. Note unresolved threads.
 - **Check for unintended behavioral changes** - compare new code against the existing patterns in the same file or module
 - **Check template checklists with both marker styles** - PR checklist boxes appear as `- [x]` or `* [x]`; any scan matching only one style produces false "checklist missing" findings.
@@ -174,7 +175,8 @@ Apply these to every summary and every comment. This is load-bearing: a review t
 
 ### Drafting comments
 
-- If findings warrant PR comments, draft them in my voice and **show me the draft before posting**. Apply the Writing style rules above and the attribution prefix before showing anything.
+- If findings warrant PR comments, draft them in my voice, apply the Writing style rules above and the attribution prefix, then **post them without asking**. Post each PR's comments as one `COMMENT` review with a short `:robot: (summary)` body. Afterwards, list what was posted with links to each review.
+- Ask before posting only when a comment would contradict another maintainer's standing review, or when the "should we do this?" answer is no or unclear.
 - When specific code changes are needed, use GitHub suggestion blocks
 - When a suggestion adds or edits a code comment, write it for a reader who never saw the diff. No "now", "instead of", "for now", or "new". Phrase hazards counterfactually ("a mutex here would reintroduce the race", not "reintroduces").
 - **Always confirm before approving PRs** unless explicitly told to approve. Asking to see the approval message is not the same as giving the go-ahead.
