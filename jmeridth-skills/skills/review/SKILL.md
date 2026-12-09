@@ -40,6 +40,8 @@ Before assessing the diff or launching any review agents, answer "should we do t
 - Consider: does this solve a real problem? Is this the right layer/repo for it? Does it duplicate existing functionality? Does it conflict with the project's direction or an existing approach?
 - State your answer explicitly in the review output before any findings
 - If the answer is "no" or "unclear", stop and raise that with me before doing the line-by-line review - a well-implemented change we should not make is still a change we should not make
+- **Never answer "yes" on your own for new scope.** A PR that adds a user-facing command, flag, public package, or exported API, and whose linked issue has no maintainer agreement, is "unclear" by definition. Stop before launching reviewers, return `needs-decision`, and propose an answer with reasons. Fixes, tests, docs, dependency bumps, and changes a maintainer already asked for may be answered "yes" without asking.
+- Why: a reviewer once answered "yes" to a new command on its own. A full security-tier review ran and the PR merged before the maintainer weighed in on scope.
 
 ### Wait on the author when another maintainer is engaged
 

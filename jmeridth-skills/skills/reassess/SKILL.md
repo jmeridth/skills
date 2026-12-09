@@ -131,6 +131,7 @@ Right after the report, start every row with `auto: true`. Do not wait for an an
   ```
 
 - `review` rows: invoke the `review` skill with the repo and number. Bucket B: tell it to focus on the delta since `raw.my_last_touch`. Bucket C: a full review. Launch every orchestrator in one message, in the background, so they run concurrently
+- New-scope C rows (a new command, flag, public package, or exported API, with no maintainer agreement on the linked issue): do not launch a review. Ask the operator "is this needed?" with a one-line proposed answer per PR, batched in one message, and record the head so the next run does not ask again. This is a blocker, so it is one of the cases that pings the operator
 - `comments` rows: invoke the `pr-comments` skill with the repo and number. It runs in the main context
 - When a background review returns, act on it with the `review` skill's own rules. It posts its comments on its own. Its `needs-decision` gates are operator pings, batched as described below
 - If a background review returns a different head SHA than the row's, record the new SHA so the next run does not redo it
