@@ -112,8 +112,8 @@ section() {
 }
 
 @test "exclude drops a session by cwd basename" {
-  printf 'standup:\n  exclude:\n    - argo\n' >"$STANDUP_CONFIG"
-  make_session $$ sess-a /x/argo
+  printf 'standup:\n  exclude:\n    - opensource\n' >"$STANDUP_CONFIG"
+  make_session $$ sess-a /x/opensource
   add_prompt sess-a 2026-12-07T20:30:00Z "hidden"
   run "$SCRIPT"
   [ "$status" -eq 0 ]

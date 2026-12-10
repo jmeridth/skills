@@ -54,18 +54,18 @@ $HANDOFF_ROOT/2026-12-07--b--x.md" ]
 }
 
 @test "exclude drops by repo or topic word" {
-  printf 'standup:\n  exclude: [argo]\n' >"$STANDUP_CONFIG"
-  mk 2026-12-07--argo--x.md 202612071000
-  mk 2026-12-07--app--argo-fix.md 202612071000
-  mk 2026-12-07--app--cargo.md 202612071000
+  printf 'standup:\n  exclude: [opensource]\n' >"$STANDUP_CONFIG"
+  mk 2026-12-07--opensource--x.md 202612071000
+  mk 2026-12-07--app--opensource-fix.md 202612071000
+  mk 2026-12-07--app--opensourcery.md 202612071000
   run "$SCRIPT"
   [ "$status" -eq 0 ]
-  [ "$(section 'handoffs (window)')" = "$HANDOFF_ROOT/2026-12-07--app--cargo.md" ]
+  [ "$(section 'handoffs (window)')" = "$HANDOFF_ROOT/2026-12-07--app--opensourcery.md" ]
 }
 
 @test "non-standard filenames are listed and exclude matches the basename" {
-  printf 'standup:\n  exclude: [argo]\n' >"$STANDUP_CONFIG"
-  mk notes-argo.md 202612071000
+  printf 'standup:\n  exclude: [opensource]\n' >"$STANDUP_CONFIG"
+  mk notes-opensource.md 202612071000
   mk notes.md 202612071000
   run "$SCRIPT"
   [ "$status" -eq 0 ]
@@ -73,8 +73,8 @@ $HANDOFF_ROOT/2026-12-07--b--x.md" ]
 }
 
 @test "exclude matches case-insensitively" {
-  printf 'standup:\n  exclude: [Argo]\n' >"$STANDUP_CONFIG"
-  mk 2026-12-07--ARGO--x.md 202612071000
+  printf 'standup:\n  exclude: [Opensource]\n' >"$STANDUP_CONFIG"
+  mk 2026-12-07--OPENSOURCE--x.md 202612071000
   run "$SCRIPT"
   [ -z "$(section 'handoffs (window)')" ]
 }
