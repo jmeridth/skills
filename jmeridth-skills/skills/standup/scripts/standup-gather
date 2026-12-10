@@ -192,7 +192,7 @@ tokenize() {
 
 # is_excluded <name>: 0 when an exclude word matches consecutive tokens of the
 # name. The name loses a trailing .md, then both sides split on
-# non-alphanumerics, so "argo" matches "app--argo-fix" but not "cargo", and
+# non-alphanumerics, so "opensource" matches "app--opensource-fix" but not "opensourcery", and
 # "go-linear" matches "x--go-linear--y". Case-insensitive.
 is_excluded() {
   local name word
