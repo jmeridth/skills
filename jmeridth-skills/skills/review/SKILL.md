@@ -157,7 +157,8 @@ Never duplicate a concern another reviewer already raised, and never post a verd
 
 - For **first-time contributors**, lead with what was done well, be warm and specific about how to fix issues, and provide step-by-step guidance rather than terse criticism
 - For established contributors or teammates, be concise and direct
-- **Tone down superlatives**: "a good move" over "the right move". Softer assertions feel less prescriptive.
+- **Ask directly.** As a maintainer or approver reviewing a contributor's PR, I hold the decision, so each ask is a direct request ("Fail fast here: ..."), not a question ("would failing fast be better?"). Ask a question only for a fact I can't get from the code, the PR, or the linked issue, when the answer changes the request. Tone (warmth, "please", a short reason) is separate from directness, and the first-time-contributor rule above still applies.
+- **Tone down superlatives**: "a good move" over "the right move".
 - **Be precise with references**: make it obvious what "this" refers to, e.g. "this suggestion above" not just "this".
 
 ### AI attribution
@@ -170,9 +171,9 @@ Never duplicate a concern another reviewer already raised, and never post a verd
 
 Apply these to every summary and every comment. This is load-bearing: a review that ignores it reads as bot noise regardless of how good the findings are.
 
-- **Run the `humanize-comments` skill on every drafted comment body.** Its three passes (shorten, make it sound human, make it non-prescriptive) are the prose rules for this skill. They are not restated here; load that skill and apply it.
+- **Run the `humanize-comments` skill on every drafted comment body.** Its three passes (shorten, make it sound human, match the ask to who decides) are the prose rules for this skill. They are not restated here; load that skill and apply it.
 - **The `:robot:` attribution prefix is exempt from humanize.** It is a disclosure marker, not prose. Apply humanize to everything after it. Severity lives in the prefix tag only; never repeat severity language ("must fix", "blocker", "nit") in the body.
-- **Structure every comment body as claim, then evidence, then ask.** The claim states what goes wrong and its impact. The evidence is the mechanism, not the verification story (no "I traced X" or "I ran Y"; state the conclusion). The ask is a question or observation that leaves the decision with the author, or a suggestion block when the fix is mechanical.
+- **Structure every comment body as claim, then evidence, then ask.** The claim states what goes wrong and its impact. The evidence is the mechanism, not the verification story (no "I traced X" or "I ran Y"; state the conclusion). The ask states the change I want, as a direct request, or a suggestion block when the fix is mechanical. Reserve question-form asks for PRs where the author holds the decision (see humanize-comments Pass 3).
 - **Keep the top-level summary short.** Lead with the verdict and any blockers. Positives are optional for established contributors; when included, cap them at 2-3 bullet points, never paragraphs.
 - For more prose guidance, see [Refactoring English](https://refactoringenglish.com/contents/) - especially "Get to the Point", "Respect the Reader's Mental Bandwidth", "Verbs Drive the Sentence", "Passive Voice Considered Harmful", "Delete Aggressively", and "Eliminate Ambiguity".
 
