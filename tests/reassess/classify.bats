@@ -409,3 +409,21 @@ reasons_of() { jq -r '.prs[0].reasons | join(" | ")' <<<"$output"; }
   run_repo o/r
   [ "$(wait_of)" = "true" ]
 }
+
+@test "a PR I approved is never a draft candidate, however long the author is quiet" {
+  pr 5 alice
+  publish
+  view 5 "[]" "[$(rv me 2026-10-01T00:00:00Z APPROVED)]" "[$(cm alice 2026-09-30T00:00:00Z)]"
+  threads 5 "[]"
+  run_repo o/r
+  [ "$(jq '[.prs[] | select(.number == 5 and .draft_candidate)] | length' <<<"$output")" -eq 0 ]
+}
+
+@test "a COMMENTED review followed by 7 quiet days still makes a draft candidate" {
+  pr 5 alice
+  publish
+  view 5 "[]" "[$(rv me 2026-10-01T00:00:00Z COMMENTED)]" "[$(cm alice 2026-09-30T00:00:00Z)]"
+  threads 5 "[]"
+  run_repo o/r
+  [ "$(jq -r '.prs[0].draft_candidate' <<<"$output")" = "true" ]
+}

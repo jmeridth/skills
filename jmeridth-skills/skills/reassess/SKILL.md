@@ -1,12 +1,14 @@
 ---
 name: reassess
-description: Scan open pull requests on the current repository, a repo passed in, or every monitored repo (refresh), and surface the ones needing attention. Finds PRs you authored that have new comments, PRs you reviewed where the author has since pushed updates, and new PRs awaiting your review. Use when the user says "reassess", "reassess refresh", "assess PRs", "check my PRs", "any PR updates", or "what PRs need my attention". Hands off to the pr-comments and review skills when available.
+description: Scan open pull requests on the current repository, a repo passed in, or every monitored repo (refresh), surface the ones needing attention, and run the recommended review or comment work on its own in background subagents. Finds PRs you authored that have new comments, PRs you reviewed where the author has since pushed updates, and new PRs awaiting your review. Pings the operator only when blocked. Use when the user says "reassess", "reassess refresh", "assess PRs", "check my PRs", "any PR updates", or "what PRs need my attention". Hands off to the pr-comments and review skills when available.
 argument-hint: [owner/repo | refresh]
 ---
 
 ## Reassess Workflow
 
-When invoked, follow this workflow automatically. Steps 1-4 never post, comment, resolve, or launch anything. The one write is the script's clone sync: a `git fetch` and a fast-forward of clean clones on their default branch (details in step 2). Never make other changes, post comments, or launch reviews before the user answers with row numbers in step 5.
+When invoked, follow this workflow automatically. It runs unattended: it reports, launches the recommended `review` and `comments` work in background subagents, and pings the operator only when it is blocked (see "When to ping the operator"). Review comments post on their own through the `review` skill. Approving PRs, requesting changes and drafting other people's PRs still need the operator.
+
+The only writes before step 5 are the script's clone sync (a `git fetch` and a fast-forward of clean clones on their default branch, details in step 2) and the memo of actions taken (step 5).
 
 A script does the deterministic work: discovery, bucket and draft-candidate classification, and clone sync. It is the single source of truth for those rules. Do not recompute them by hand. Your job is the judgment around its output.
 
@@ -39,6 +41,8 @@ It searches with `gh search prs`, fetches detail for the candidates only, classi
 
 The recently closed window defaults to 3 days. Pass `--closed-since 24h` (or `7d`, and so on) only when the user asks for a different window.
 
+The script also reads a memo of actions already taken, at `${XDG_STATE_HOME:-~/.local/state}/jmeridth-skills/reassess-acted.json` by default (`--state PATH` overrides it). The memo keys each PR by head SHA, so a row acted on at its current head is never auto-run again until the author pushes. At most 5 rows get `auto: true` per run (`--max-auto N` changes that, and the user's number wins). The rest are counted in `deferred` and come up on the next run. Pass a different `--max-auto` only when the user asks.
+
 Exit codes:
 
 - `0`: success
@@ -53,6 +57,8 @@ Output:
 {
   "prs": [{"repo": "", "number": 0, "title": "", "author": "", "bucket": "A|B|C|null",
            "isDraft": false, "draft_candidate": false, "maintainer_wait": false,
+           "head_sha": "", "action": "comments|review|wait|draft", "acted": false, "auto": false,
+           "ci_awaiting": [0], "ci_risk_paths": [], "ci_scanned": false,
            "reasons": [], "roles": [], "updatedAt": "", "clone_path": "or null",
            "raw": {"last_other_activity": "", "my_last_activity": "", "my_last_review": "",
                    "my_last_touch": "", "head_commit": "",
@@ -60,7 +66,8 @@ Output:
   "closed": [{"repo": "", "number": 0, "title": "", "author": "", "roles": [],
               "state": "MERGED|CLOSED", "closedAt": "", "mergedBy": "or null"}],
   "sync": [{"repo": "", "status": "synced|skipped", "reason": "", "clone_path": "or null"}],
-  "truncated": [{"query": ""}]
+  "truncated": [{"query": ""}],
+  "deferred": 0
 }
 ```
 
@@ -73,8 +80,14 @@ What the buckets mean (the script applies these; use them to explain, not to rec
 - **Maintainer wait** (`maintainer_wait: true`) is a flag on bucket C rows: another maintainer (a non-bot `MEMBER`, `OWNER`, or `COLLABORATOR` who is neither me nor the author) has commented, reviewed, or left an inline comment (approvals and resolved threads do not count), and the later of their last engagement and the author's last activity is under 3 days old. The author gets 3 days to respond before I pile on. The row keeps its bucket and its place in the sort, and `reasons` says who engaged or when the author was last active
 - The wait does not apply when the PR requests my review and another maintainer @-mentioned me in a comment or review. `reasons` then names who asked
 - Bucket B rows are never gated. When another maintainer has engaged, `reasons` notes it
-- **Draft candidate** is a flag, not a bucket: required checks failing, or no author activity 7+ days after my review. It never applies to my PRs or drafts
+- **Draft candidate** is a flag, not a bucket: required checks failing, or no author activity 7+ days after my review. A review of mine that approved the PR never counts. It never applies to my PRs or drafts
 - **Closed**: a PR I reviewed or commented on that merged or closed inside the window, newest first. It is never a row and never takes an action. A PR reopened since then is left out, since the open searches report it
+- **`action`** is the recommended action: `comments` for A, `review` for B and C, `wait` for a C row with `maintainer_wait`, `draft` for a draft candidate with no bucket
+- **`acted`**: the memo holds this row's action at its current head SHA
+- **`ci_awaiting`**: IDs of CI runs at the head SHA that wait for maintainer approval (fork PRs). Always empty on my own PRs
+- **`ci_risk_paths`**: changed files that run as CI or build code or change what CI trusts (`.github/`, Makefiles, shell scripts, `go.mod`/`go.sum`, Dockerfiles, GoReleaser config, `scripts/`)
+- **`ci_scanned`**: the memo holds a CI-safety scan of this PR at its current head SHA
+- **`auto`**: run this row's action now without asking. Only `review` and `comments` rows that are not `acted` qualify, up to the cap. `draft` and `wait` rows are never `auto`
 
 ### 3. Apply judgment
 
@@ -98,18 +111,51 @@ Print one table before doing anything else. Number every row, starting at 1 and 
 ```
 
 - Link every PR as a clickable markdown link
-- The `Action` column is the recommended action, one word from the list in step 5. Bucket A gets `comments`, B and C get `review`, a C row with `maintainer_wait: true` gets `wait`, and a draft candidate with no bucket gets `draft`
+- The `Action` column is the row's `action`. Mark it `(auto)` when `auto` is true, `(done at head)` when `acted` is true, and `(next run)` when it qualified but the cap deferred it
 - A draft candidate that also has a bucket keeps the bucket's action. Say "also draft candidate: {reason}" in the `What changed` column. The user can still answer `draft` for that row
 - The script already sorts rows by bucket, then `updatedAt`, newest first. Keep that order and number in that order
 - After the table, when `closed` is not empty, list it under "Merged or closed recently", one line per PR: link, title, `merged by {mergedBy}` or `closed without merging`, and `closedAt`. No row numbers. Never say a PR's state is unconfirmed when it appears here; when a PR acted on earlier in the session is in neither `prs` nor `closed`, look it up with `gh pr view` instead of guessing
 - If `prs` is empty and `truncated` is empty, say "All caught up - no PRs need attention", still list `closed` if it is not empty, and stop. If `truncated` is not empty, say the result may be incomplete instead
-- End the report with one line telling the user how to answer: `Reply with row numbers and an action, for example "1 comments, 2-4 review, 5 draft, 6 skip". A bare number runs the Action shown; on a wait row it does nothing.`
+- Keep the table short when nothing changed: on a run where no row is `auto` and no row needs the operator, print one line, `No new work: N rows unchanged at their head`, instead of the full table
+- End the report with one line: `Running N in the background. Reply with row numbers and an action to override, for example "5 draft, 6 skip".`
 
-### 5. Wait for approval, then act
+### 5. Act on auto rows, then take overrides
 
-Wait for the user to answer with row numbers. Never act without an explicit answer.
+Right after the report, start every row with `auto: true`. Do not wait for an answer.
 
-Actions the user can give:
+- Echo the plan in one line per row, for example `2 review o/api#12 (auto)`
+- Record each row in the memo **before** starting it, so an overlapping run (for example a `/loop` tick) does not start it twice:
+
+  ```bash
+  "$SCRIPT" --record owner/repo#12 review <head_sha>
+  ```
+
+- `review` rows: invoke the `review` skill with the repo and number. Bucket B: tell it to focus on the delta since `raw.my_last_touch`. Bucket C: a full review. Launch every orchestrator in one message, in the background, so they run concurrently
+- New-scope C rows (a new command, flag, public package, or exported API, with no maintainer agreement on the linked issue): do not launch a review. Ask the operator "is this needed?" with a one-line proposed answer per PR, batched in one message, and record the head so the next run does not ask again. This is a blocker, so it is one of the cases that pings the operator
+- `comments` rows: invoke the `pr-comments` skill with the repo and number. It runs in the main context
+- When a background review returns, act on it with the `review` skill's own rules. It posts its comments on its own. Its `needs-decision` gates are operator pings, batched as described below
+- If a background review returns a different head SHA than the row's, record the new SHA so the next run does not redo it
+
+#### Approve waiting CI runs
+
+Fork PRs need a maintainer to approve their CI runs, and a review is only half done without that runtime evidence. For every row with a non-empty `ci_awaiting` and `ci_scanned: false`, decide whether the diff is a security risk to run in CI, then approve the runs if it is not. Use the `pull_request` trigger's guarantees (read-only token, no secrets) as context, not as a reason to skip the read.
+
+- **Who reads the diff.** For a row that is also starting a `review`, ask its orchestrator to return a `ci_safety` verdict (SAFE or RISK, with file:line for RISK) in its report. For every other row, send all of them to one background subagent in one batch. It reads each full diff with `gh pr diff` and never checks out or runs PR code
+- **RISK** means the diff does any of these: modifies `.github/`; adds network calls to new hosts; reads, prints or sends tokens or secrets beyond existing behavior; adds `curl | sh`, encoded or binary payloads, or new dependencies or `replace` directives; starts background or unrelated processes; writes outside the repo and temp dirs; or makes a Makefile or script run new commands in CI. A row with `ci_risk_paths` needs the reader to clear each listed path by name
+- **SAFE**: approve every run, one ID per line, and only if the head has not moved since the scan:
+
+  ```bash
+  [ "$(gh pr view N --repo owner/repo --json headRefOid -q .headRefOid)" = "<head_sha>" ] &&
+  gh api "repos/owner/repo/actions/runs?head_sha=<head_sha>&status=action_required" -q '.workflow_runs[].id' |
+    while read -r id; do gh api -X POST "repos/owner/repo/actions/runs/$id/approve" >/dev/null; done
+  ```
+
+  Never loop over an unquoted `$ids` variable. zsh does not word-split it, and the whole list becomes one bad URL
+- **RISK**: approve nothing and ping the operator with the file:line and what it does
+- Record the scan either way, so the next run does not read the same diff again: `"$SCRIPT" --record owner/repo#N ci <head_sha>`. A new push clears it
+- If an approval call is refused (permissions or an auto-mode check), stop approving for that PR and ping the operator. Do not retry another way
+
+The user can still answer with row numbers at any time. Actions the user can give:
 
 | Action | What it does |
 | --- | --- |
@@ -117,6 +163,7 @@ Actions the user can give:
 | `comments` | Invoke the `pr-comments` skill. Bucket A rows |
 | `draft` | Move the PR to draft with `gh pr ready {number} --repo {repo} --undo`. Valid on any row flagged as a draft candidate |
 | `wait` | Do nothing yet: another maintainer is waiting on the author. A bare number on a `wait` row does nothing. The user can still answer `review` for the row to review it anyway |
+| `redo` | Run the row's action again even though it is `acted` |
 | `details` | Show the row's `reasons` and `raw` timestamps. Changes nothing |
 | `skip` | Do nothing with the row |
 
@@ -126,6 +173,7 @@ Reading the answer:
 - Numbers refer to the most recent table only. After a new run, renumber and ignore numbers from older tables
 - If a number does not exist, an action does not fit the row (for example `comments` on a bucket B row), or the answer is ambiguous, ask one short question. Do not guess
 - Before acting, echo the parsed plan in one line per row, for example `2 review o/api#12`, then proceed. Do not ask for a second confirmation
+- Record every `review` or `comments` the user asks for in the memo too
 - A row number with `draft` is the explicit per-PR approval the draft rule needs. A number without `draft` never moves a PR to draft
 - If `draft` fails for lack of permission (write access is required to draft someone else's PR), report that and move on. Do not retry or work around it
 - If the `review` or `pr-comments` skill is not available, say so and offer a manual `gh` based workflow instead of silently improvising
@@ -133,12 +181,26 @@ Reading the answer:
 
 When several rows get `review`, the `review` skill can run them concurrently in separate orchestrator subagents.
 
+### When to ping the operator
+
+Ping only when blocked, and batch every ping from one run into a single message. Blocked means one of:
+
+- A review returned `needs-decision` (a "should we do this?" answer of no or unclear, or a maintainer wait)
+- A `draft` row: moving someone else's PR to draft needs per-PR approval
+- A CI-safety scan returned RISK, or a CI approval call was refused
+- The script exited non-zero (config, rate limit, auth, or other failure)
+- A `pr-comments` run needs a decision its own skill says to hand back
+
+Everything else is not a ping: clean reviews with no findings, acted rows, wait rows, deferred rows and skipped syncs. Put them in a short log line, not a question.
+
 ### Rules
 
-- Steps 1-4 never post, commit, or resolve threads. The only write is the script's clone sync (fetch plus fast-forward of clean default-branch clones)
+- Steps 1-4 never post, commit, or resolve threads. Their only writes are the script's clone sync (fetch plus fast-forward of clean default-branch clones) and the memo
+- Auto mode never approves PRs, requests changes, resolves threads or drafts a PR. Those stay behind the `review` and `pr-comments` gates or need a row number with `draft`. On its own it only posts review comments through the `review` skill and approves waiting CI runs on a diff scanned as SAFE at its current head
+- Never edit the memo by hand. Use `--record`
 - Always use the authenticated login (the script reads it from `gh api user`), never assume the username
 - **Fresh queries every invocation**: run the script again on every invocation. Never carry forward bucket assignments or "unchanged since" judgments from an earlier run in the same session; human activity between runs (an approval, a review, a push) is exactly what this workflow exists to catch. Audit: a run whose transcript reuses a prior run's table without re-running the script is invalid
-- `refresh` runs only when the user asks. Nothing polls in the background. A recurring check can wrap `reassess refresh` later with `/loop` or `/schedule`
+- `refresh` runs only when the user asks. A recurring check can wrap `reassess` or `reassess refresh` with `/loop` or `/schedule`. The memo keeps the ticks from redoing work
 - Always ignore resolved review threads when deciding whether a PR has new activity (the script already does)
 - Timestamps compare in UTC as the API returns them; do not parse them into local time
 - When handing off to `pr-comments` or `review`, pass the repo explicitly

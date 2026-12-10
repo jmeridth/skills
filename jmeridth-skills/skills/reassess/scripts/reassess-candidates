@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Discover open PRs needing attention for one repo or a config of monitored
 # repos, classify them into buckets A/B/C, list PRs I touched that closed
-# recently, and print JSON.
+# recently, and print JSON. Each row carries its recommended action and
+# whether to run it automatically, judged against a memo of past actions.
 set -euo pipefail
 
 EX_GENERIC=1
@@ -12,14 +13,28 @@ EX_UNAUTH=4
 usage() {
   cat <<'USAGE'
 Usage:
-  reassess-candidates [--closed-since WINDOW] owner/repo
-  reassess-candidates [--closed-since WINDOW] --config PATH
+  reassess-candidates [--closed-since WINDOW] [--state PATH] [--max-auto N] owner/repo
+  reassess-candidates [--closed-since WINDOW] [--state PATH] [--max-auto N] --config PATH
+  reassess-candidates [--state PATH] --record OWNER/REPO#N ACTION HEAD_SHA
   reassess-candidates --dump-config --config PATH
   reassess-candidates --dump-queries [--closed-since WINDOW] (owner/repo | --config PATH)
   reassess-candidates --help
 
 --closed-since sets how far back the recently closed list looks, as a
 number of days or hours (3d, 24h). Default 3d.
+
+--state is the memo of actions already taken, keyed by PR and head SHA.
+Default: ${XDG_STATE_HOME:-~/.local/state}/jmeridth-skills/reassess-acted.json.
+A row whose action was recorded at its current head SHA is marked acted and
+never auto-runs again until the head moves.
+
+--max-auto caps how many rows get auto: true in one run, in sort order.
+Default 5. Rows past the cap are counted in "deferred".
+
+--record writes ACTION (review, comments, or ci) at HEAD_SHA for one PR to
+the memo and prunes entries older than 30 days. It needs no gh auth. A ci
+entry marks the PR's diff as scanned for CI safety at that head; it is kept
+apart from the review or comments entry.
 
 Exit codes: 1 generic, 2 config error, 3 rate limit, 4 gh not authenticated.
 USAGE
@@ -247,7 +262,15 @@ classify_pr() {
   number=$(jq -r .number <<<"$pr")
   owner=${repo%%/*}
   name=${repo#*/}
-  view=$(run_gh pr view "$number" --repo "$repo" --json comments,reviews,commits) || return $?
+  view=$(run_gh pr view "$number" --repo "$repo" --json comments,reviews,commits,headRefOid,files) || return $?
+  # CI runs from forks can wait for maintainer approval. Look them up for
+  # other people's PRs only.
+  local sha runs awaiting='[]'
+  sha=$(jq -r '.headRefOid // empty' <<<"$view")
+  if [[ -n "$sha" && "$(jq -r .author <<<"$pr")" != "$LOGIN" ]]; then
+    runs=$(run_gh api "repos/$repo/actions/runs?head_sha=$sha&status=action_required") || return $?
+    awaiting=$(jq -c 'if type == "object" then [.workflow_runs[]?.id] else [] end' <<<"$runs") || return 1
+  fi
   threads=$(run_gh api graphql -f query="$THREADS_QUERY" -f owner="$owner" -f repo="$name" \
     -F number="$number") || return $?
   checks='{"state": "skipped", "items": []}'
@@ -274,7 +297,8 @@ classify_pr() {
   # shellcheck disable=SC2016 # all $names below are jq variables
   jq -cn --argjson pr "$pr" --slurpfile v <(printf '%s' "$view") \
     --slurpfile t <(printf '%s' "$threads") \
-    --argjson checks "$checks" --arg login "$LOGIN" --arg now "$now" '
+    --argjson checks "$checks" --arg login "$LOGIN" --arg now "$now" \
+    --argjson awaiting "$awaiting" --arg risk_re "$CI_RISK_RE" '
     def isbot: endswith("[bot]");
     def latest: if length == 0 then null else max end;
     def secs: fromdateiso8601;
@@ -320,7 +344,12 @@ classify_pr() {
        | unique) as $mentioners
     | (($pr.roles | index("review-requested")) != null and ($mentioners | length) > 0) as $asked
     | ($last_maint != null and ($now | secs) - ($quiet_since | secs) < 259200) as $recent
-    | ($my_review != null and ($now | secs) - ($my_review | secs) >= 604800
+    | ([$ev[] | select(.who == $login and .kind == "review")] | sort_by(.at) | last | .state)
+      as $my_review_state
+    # An approval leaves nothing for the author to answer, so silence after it
+    # is not staleness.
+    | ($my_review != null and $my_review_state != "APPROVED"
+       and ($now | secs) - ($my_review | secs) >= 604800
        and ($author_last == null or $author_last < $my_review)) as $stale
     | ([$checks.items[] | select(.bucket == "fail") | .name]) as $failing
     | ($mine | not) as $theirs
@@ -332,10 +361,18 @@ classify_pr() {
        else null end) as $bucket
     | ($bucket == "C" and $recent and ($asked | not)) as $wait
     | ($theirs and ($pr.isDraft | not) and (($failing | length) > 0 or $stale)) as $draftable
+    | (if $bucket == "A" then "comments"
+       elif $bucket == "B" then "review"
+       elif $bucket == "C" then (if $wait then "wait" else "review" end)
+       elif $draftable then "draft"
+       else null end) as $action
     | {
         repo: $pr.repo, number: $pr.number, title: $pr.title, author: $pr.author,
         isDraft: $pr.isDraft, updatedAt: $pr.updatedAt, roles: $pr.roles,
         bucket: $bucket, draft_candidate: $draftable, maintainer_wait: $wait,
+        head_sha: ($v[0].headRefOid // null), action: $action,
+        ci_awaiting: $awaiting,
+        ci_risk_paths: [$v[0].files[]?.path | select(test($risk_re))],
         reasons: (
           (if $bucket == "A" then
              ["new feedback from " + ([$others[] | select(.at > ($my_activity // "")) | .who] | unique | join(", "))]
@@ -386,6 +423,77 @@ classify_all() {
     def rank: {"A": 0, "B": 1, "C": 2}[.bucket // ""] // 3;
     map(select(.bucket != null or .draft_candidate))
     | sort_by(.updatedAt) | reverse | sort_by(rank)' <<<"$rows"
+}
+
+AUTO_ACTIONS='["review", "comments"]'
+RECORD_ACTIONS='["review", "comments", "ci"]'
+# Paths that run as CI or build code, or change what CI trusts. A PR touching
+# any of them needs its diff read before its waiting CI runs are approved.
+CI_RISK_RE='^\.github/|(^|/)Makefile$|\.(sh|bash)$|(^|/)go\.(mod|sum)$|(^|/)Dockerfile|(^|/)\.goreleaser|(^|/)scripts?/'
+
+# load_memo <path>: print the memo object, {} when the file does not exist.
+load_memo() {
+  local path="$1"
+  if [[ ! -e "$path" ]]; then
+    echo '{}'
+    return 0
+  fi
+  jq -ce 'if type == "object" then . else error("not an object") end' "$path" 2>/dev/null || {
+    echo "memo file is not a JSON object: $path" >&2
+    return "$EX_GENERIC"
+  }
+}
+
+# apply_memo <prs-json> <memo-json> <max-auto>: mark rows acted when the memo
+# holds the same action at the same head SHA, then set auto on the first
+# max-auto rows that can run unattended. Prints {prs, deferred}.
+apply_memo() {
+  # shellcheck disable=SC2016 # $memo, $max, $auto_actions are jq variables
+  jq -c --argjson memo "$2" --argjson max "$3" --argjson auto_actions "$AUTO_ACTIONS" '
+    ($memo | with_entries(.key |= ascii_downcase)) as $m
+    | map(. as $p
+          | (($p.repo | ascii_downcase) + "#" + ($p.number | tostring)) as $k
+          | ($m[$k]) as $e
+          | ($m[$k + "/ci"]) as $ci
+          | .acted = ($e != null and $p.head_sha != null
+                      and $e.head_sha == $p.head_sha and $e.action == $p.action)
+          | .ci_scanned = ($ci != null and $p.head_sha != null and $ci.head_sha == $p.head_sha))
+    | reduce range(0; length) as $i ({prs: ., n: 0, deferred: 0};
+        .prs[$i] as $p
+        | (($auto_actions | index($p.action)) != null and ($p.acted | not)) as $eligible
+        | if $eligible and .n < $max then .prs[$i].auto = true | .n += 1
+          else .prs[$i].auto = false | (if $eligible then .deferred += 1 else . end) end)
+    | {prs, deferred}' <<<"$1"
+}
+
+# record_action <state> <owner/repo#n> <action> <head-sha> <now>: store one
+# action in the memo and drop entries older than 30 days.
+record_action() {
+  local state="$1" key="$2" action="$3" sha="$4" now="$5" memo tmp
+  if [[ ! "$key" =~ ^[^/#[:space:]]+/[^/#[:space:]]+#[0-9]+$ ]]; then
+    echo "--record expects OWNER/REPO#N, got: $key" >&2
+    return "$EX_GENERIC"
+  fi
+  if ! jq -e --arg a "$action" 'index($a) != null' >/dev/null <<<"$RECORD_ACTIONS"; then
+    echo "--record action must be review, comments, or ci, got: $action" >&2
+    return "$EX_GENERIC"
+  fi
+  if [[ ! "$sha" =~ ^[0-9A-Za-z]+$ ]]; then
+    echo "--record expects a head SHA, got: $sha" >&2
+    return "$EX_GENERIC"
+  fi
+  memo=$(load_memo "$state") || return $?
+  [[ "$action" == "ci" ]] && key="$key/ci"
+  mkdir -p "$(dirname "$state")"
+  tmp=$(mktemp "$state.XXXXXX")
+  # shellcheck disable=SC2016 # $k, $a, $h, $now are jq variables
+  jq --arg k "$key" --arg a "$action" --arg h "$sha" --arg now "$now" '
+    with_entries(select((($now | fromdateiso8601) - (.value.at | fromdateiso8601)) < 2592000))
+    | .[$k] = {action: $a, head_sha: $h, at: $now}' <<<"$memo" >"$tmp" || {
+    rm -f "$tmp"
+    return "$EX_GENERIC"
+  }
+  mv "$tmp" "$state"
 }
 
 # remote_for <path> <owner/name>: print a remote whose URL points at the repo.
@@ -492,7 +600,9 @@ sync_all() {
 
 main() {
   local repo="" config="" dump_config=0 dump_queries=0 cfg queries found now prs syncs top
-  local window="3d" window_secs since closed
+  local window="3d" window_secs since closed memo applied max_auto=5
+  local state="${XDG_STATE_HOME:-$HOME/.local/state}/jmeridth-skills/reassess-acted.json"
+  local -a record=()
   while (($#)); do
     case "$1" in
       --help | -h)
@@ -507,6 +617,22 @@ main() {
         window="${2:?--closed-since needs a window like 3d or 24h}"
         shift
         ;;
+      --state)
+        state="${2:?--state needs a path}"
+        shift
+        ;;
+      --max-auto)
+        max_auto="${2:?--max-auto needs a number}"
+        shift
+        ;;
+      --record)
+        (($# >= 4)) || {
+          echo "--record needs OWNER/REPO#N ACTION HEAD_SHA" >&2
+          return "$EX_GENERIC"
+        }
+        record=("$2" "$3" "$4")
+        shift 3
+        ;;
       --dump-config) dump_config=1 ;;
       --dump-queries) dump_queries=1 ;;
       -*)
@@ -519,8 +645,19 @@ main() {
     shift
   done
 
+  now=${REASSESS_NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
+  if ((${#record[@]})); then
+    record_action "$state" "${record[@]}" "$now"
+    return $?
+  fi
+
   if [[ -z "$repo" && -z "$config" ]]; then
     usage >&2
+    return "$EX_GENERIC"
+  fi
+
+  if [[ ! "$max_auto" =~ ^[0-9]+$ ]]; then
+    echo "--max-auto expects a whole number, got: $max_auto" >&2
     return "$EX_GENERIC"
   fi
 
@@ -530,7 +667,6 @@ main() {
   fi
   window_secs=$((10#${BASH_REMATCH[1]} * 3600))
   [[ "${BASH_REMATCH[2]}" == "d" ]] && window_secs=$((window_secs * 24))
-  now=${REASSESS_NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
   since=$(jq -rn --arg now "$now" --argjson s "$window_secs" '($now | fromdateiso8601) - $s | todate')
 
   if [[ -n "$config" ]]; then
@@ -556,14 +692,18 @@ main() {
     printf '%s\n' "$queries"
     return 0
   fi
+  memo=$(load_memo "$state")
   found=$(discover "$cfg" "$queries")
   closed=$(closed_details "$(jq -c .closed <<<"$found")")
   prs=$(classify_all "$(jq -c .prs <<<"$found")" "$now")
+  applied=$(apply_memo "$prs" "$memo" "$((10#$max_auto))")
+  prs=$(jq -c .prs <<<"$applied")
   syncs=$(sync_all "$cfg" "$prs")
   # shellcheck disable=SC2016 # $prs, $syncs are jq variables
   jq -c --slurpfile prs <(printf '%s' "$prs") --slurpfile syncs <(printf '%s' "$syncs") \
-    --slurpfile closed <(printf '%s' "$closed") '
+    --slurpfile closed <(printf '%s' "$closed") --argjson deferred "$(jq .deferred <<<"$applied")" '
     . + {
+      deferred: $deferred,
       closed: $closed[0],
       prs: ($prs[0] | map(. as $p | .clone_path = ([$syncs[0][]
         | select((.repo | ascii_downcase) == ($p.repo | ascii_downcase)) | .clone_path][0]))),
