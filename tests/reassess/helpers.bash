@@ -11,6 +11,8 @@ setup_stub() {
   : >"$GH_STUB_DIR/calls.log"
   echo "me" >"$GH_STUB_DIR/user"
   export PATH="$BATS_TEST_DIRNAME/bin:$PATH"
+  # Keep the memo and the snapshot cache out of the real state directory.
+  export XDG_STATE_HOME="$BATS_TEST_TMPDIR/xdg-state"
 }
 
 # write_config <yaml-text>: write the text to $BATS_TEST_TMPDIR/config.yaml.

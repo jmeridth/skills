@@ -20,6 +20,68 @@ if [[ "${1:-}" == "api" && "${2:-}" == "user" ]]; then
   exit 0
 fi
 
+# Batched PR query: answer each alias pK from the per-PR fixtures the helpers
+# write (pr_view__N, api_graphql__number_N, pr_checks__N), reshaped into the
+# GraphQL node the script reads. Checks are answered only for aliases whose
+# query asks for them.
+if [[ "${1:-}" == "api" && "${2:-}" == "graphql" && "$*" == *"query reassessBatch"* ]]; then
+  query="" nodes="{}"
+  declare -a nums=()
+  shift 2
+  while (($#)); do
+    case "$1" in
+      -f | -F)
+        case "$2" in
+          query=*) query="${2#query=}" ;;
+          n[0-9]*)
+            name="${2%%=*}"
+            nums[${name#n}]="${2#*=}"
+            ;;
+        esac
+        shift 2
+        ;;
+      *) shift ;;
+    esac
+  done
+  for k in "${!nums[@]}"; do
+    n="${nums[$k]}"
+    view='{"comments":[],"reviews":[],"commits":[]}'
+    [[ -f "$dir/pr_view__$n.json" ]] && view=$(cat "$dir/pr_view__$n.json")
+    threads='{"nodes":[]}'
+    [[ -f "$dir/api_graphql__number_$n.json" ]] &&
+      threads=$(jq -c '.data.repository.pullRequest.reviewThreads' "$dir/api_graphql__number_$n.json")
+    checks='null'
+    if [[ "$query" == *"pullRequestNumber: \$n$k)"* ]]; then
+      if [[ -f "$dir/pr_checks__$n.paged" ]]; then
+        checks='{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":true},"nodes":[]}}}}]}'
+      elif [[ -f "$dir/pr_rollup__$n.json" ]]; then
+        checks=$(jq -c '{nodes: [{commit: {statusCheckRollup: {contexts: {pageInfo: {hasNextPage: false}, nodes: .}}}}]}' \
+          "$dir/pr_rollup__$n.json")
+      elif [[ -f "$dir/pr_checks__$n.json" ]]; then
+        checks=$(jq -c '{nodes: [{commit: {statusCheckRollup: {contexts: {pageInfo: {hasNextPage: false}, nodes: [.[] | {
+          __typename: "CheckRun", name, isRequired: true,
+          status: (if .bucket == "pending" then "IN_PROGRESS" else "COMPLETED" end),
+          conclusion: ({"pass": "SUCCESS", "fail": "FAILURE", "skipping": "SKIPPED", "cancel": "CANCELLED"}[.bucket] // null)
+        }]}}}}]}' "$dir/pr_checks__$n.json")
+      else
+        checks='{"nodes":[{"commit":{"statusCheckRollup":null}}]}'
+      fi
+    fi
+    nodes=$(jq -c --arg k "p$k" --argjson v "$view" --argjson t "$threads" --argjson c "$checks" '
+      .[$k] = {pullRequest: ({
+        headRefOid: $v.headRefOid,
+        comments: {nodes: ($v.comments // [])},
+        reviews: {nodes: ($v.reviews // [])},
+        commits: {nodes: [($v.commits // [])[] | {commit: {committedDate,
+          authors: {nodes: [.authors[]? | {user: {login}}]}}}]},
+        files: {nodes: ($v.files // [])},
+        reviewThreads: $t
+      } + (if $c == null then {} else {head: $c} end))}' <<<"$nodes")
+  done
+  jq -c '{data: .}' <<<"$nodes"
+  exit 0
+fi
+
 base="${1:-}_${2:-}"
 base="${base//[^a-zA-Z0-9_]/_}"
 

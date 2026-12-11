@@ -13,8 +13,10 @@ EX_UNAUTH=4
 usage() {
   cat <<'USAGE'
 Usage:
-  reassess-candidates [--closed-since WINDOW] [--state PATH] [--max-auto N] owner/repo
-  reassess-candidates [--closed-since WINDOW] [--state PATH] [--max-auto N] --config PATH
+  reassess-candidates [--closed-since WINDOW] [--state PATH] [--max-auto N]
+                      [--cache PATH | --no-cache] owner/repo
+  reassess-candidates [--closed-since WINDOW] [--state PATH] [--max-auto N]
+                      [--cache PATH | --no-cache] --config PATH
   reassess-candidates [--state PATH] --record OWNER/REPO#N ACTION HEAD_SHA
   reassess-candidates --dump-config --config PATH
   reassess-candidates --dump-queries [--closed-since WINDOW] (owner/repo | --config PATH)
@@ -30,6 +32,13 @@ never auto-runs again until the head moves.
 
 --max-auto caps how many rows get auto: true in one run, in sort order.
 Default 5. Rows past the cap are counted in "deferred".
+
+--cache is a snapshot of what GitHub returned for each PR, so a PR whose
+updatedAt has not moved is not read again. Someone else's PR is still read
+again after 30 minutes, since CI results do not move updatedAt. Closed PRs
+are read once. Default:
+${XDG_STATE_HOME:-~/.local/state}/jmeridth-skills/reassess-cache.json.
+Deleting it is always safe. --no-cache neither reads nor writes it.
 
 --record writes ACTION (review, comments, or ci) at HEAD_SHA for one PR to
 the memo and prunes entries older than 30 days. It needs no gh auth. A ci
@@ -227,202 +236,427 @@ discover() {
     }' <<<"$found"
 }
 
-# closed_details <closed-json>: look up each recently closed search hit and
-# print them newest first, with state MERGED or CLOSED and who merged it. A PR
-# reopened since the search is dropped; the open searches report it.
-closed_details() {
-  local closed="$1" pr repo number view rows="[]"
-  while IFS= read -r pr; do
-    repo=$(jq -r .repo <<<"$pr") || return 1
-    number=$(jq -r .number <<<"$pr") || return 1
-    view=$(run_gh pr view "$number" --repo "$repo" --json state,closedAt,mergedBy) || return $?
-    # shellcheck disable=SC2016 # $pr, $view are jq variables
-    rows=$(jq -c --argjson pr "$pr" --slurpfile view <(printf '%s' "$view") '
-      . + [$view[0] | select(.state != "OPEN")
-           | $pr + {state, closedAt, mergedBy: (.mergedBy.login // null)}]' <<<"$rows") || return 1
-  done < <(jq -c '.[]' <<<"$closed")
-  jq -c 'sort_by(.closedAt) | reverse' <<<"$rows"
-}
+# Detail reads put BATCH_SIZE PRs in one GraphQL query and run at most
+# PARALLEL requests at once. GitHub's secondary rate limits punish bursts, so
+# keep PARALLEL small.
+BATCH_SIZE=10
+PARALLEL=4
+# A cached PR by someone else is read again after CHECKS_TTL seconds even when
+# its updatedAt is unchanged: CI results and runs waiting for approval do not
+# bump updatedAt. My own PRs use neither, so theirs is the only TTL.
+CHECKS_TTL=1800
+CACHE_VERSION=1
 
-# shellcheck disable=SC2016 # $owner, $repo, $number are GraphQL variables
-THREADS_QUERY='query($owner: String!, $repo: String!, $number: Int!) {
-  repository(owner: $owner, name: $repo) {
-    pullRequest(number: $number) {
-      reviewThreads(first: 100) {
-        nodes { isResolved comments(first: 100) { nodes { author { login } authorAssociation createdAt } } }
-      }
-    }
-  }
-}'
-
-# classify_pr <pr-json> <now-utc>: fetch detail for one candidate and print its row.
-classify_pr() {
-  local pr="$1" now="$2" repo number owner name view threads checks drafty
-  repo=$(jq -r .repo <<<"$pr")
-  number=$(jq -r .number <<<"$pr")
-  owner=${repo%%/*}
-  name=${repo#*/}
-  view=$(run_gh pr view "$number" --repo "$repo" --json comments,reviews,commits,headRefOid,files) || return $?
-  # CI runs from forks can wait for maintainer approval. Look them up for
-  # other people's PRs only.
-  local sha runs awaiting='[]'
-  sha=$(jq -r '.headRefOid // empty' <<<"$view")
-  if [[ -n "$sha" && "$(jq -r .author <<<"$pr")" != "$LOGIN" ]]; then
-    runs=$(run_gh api "repos/$repo/actions/runs?head_sha=$sha&status=action_required") || return $?
-    awaiting=$(jq -c 'if type == "object" then [.workflow_runs[]?.id] else [] end' <<<"$runs") || return 1
-  fi
-  threads=$(run_gh api graphql -f query="$THREADS_QUERY" -f owner="$owner" -f repo="$name" \
-    -F number="$number") || return $?
-  checks='{"state": "skipped", "items": []}'
-  drafty=$(jq -r '(.author != $login) and (.isDraft | not)' --arg login "$LOGIN" <<<"$pr")
-  if [[ "$drafty" == "true" ]]; then
-    # gh pr checks exits non-zero for failing or pending checks, so judge by
-    # the JSON on stdout, not the exit code.
-    local out errf
-    errf=$(mktemp)
-    out=$(gh pr checks "$number" --repo "$repo" --required --json name,bucket 2>"$errf") || true
-    if jq -e 'type == "array"' >/dev/null 2>&1 <<<"$out"; then
-      checks=$(jq -c '{state: "ok", items: .}' <<<"$out")
-    elif grep -qi 'no required checks reported' "$errf"; then
-      checks='{"state": "ok", "items": []}'
-    elif grep -Eqi "$RATE_LIMIT_RE" "$errf"; then
-      rm -f "$errf"
-      echo "rate limited: gh pr checks $number" >&2
-      return "$EX_RATE_LIMIT"
-    else
-      checks='{"state": "unavailable", "items": []}'
+# reap_jobs: wait for every pid in the caller's pids array, fold their exit
+# codes into the caller's rc (a rate limit wins over other failures), and
+# clear pids. Relies on bash's dynamic scope for pids and rc.
+reap_jobs() {
+  local p s
+  for p in ${pids[@]+"${pids[@]}"}; do
+    s=0
+    wait "$p" || s=$?
+    if ((s == EX_RATE_LIMIT)); then
+      rc=$s
+    elif ((s && ! rc)); then
+      rc=$s
     fi
-    rm -f "$errf"
-  fi
-  # shellcheck disable=SC2016 # all $names below are jq variables
-  jq -cn --argjson pr "$pr" --slurpfile v <(printf '%s' "$view") \
-    --slurpfile t <(printf '%s' "$threads") \
-    --argjson checks "$checks" --arg login "$LOGIN" --arg now "$now" \
-    --argjson awaiting "$awaiting" --arg risk_re "$CI_RISK_RE" '
-    def isbot: endswith("[bot]");
-    def latest: if length == 0 then null else max end;
-    def secs: fromdateiso8601;
-    def days_ago: ((($now | secs) - secs) / 86400 | floor | tostring) + " days ago";
-    ($pr.author == $login) as $mine
-    | ($t[0].data.repository.pullRequest.reviewThreads.nodes // []) as $threads
-    | [
-        ($v[0].comments[]? | {who: (.author.login // "ghost"), at: .createdAt, kind: "comment",
-                               assoc: .authorAssociation, body: (.body // "")}),
-        ($v[0].reviews[]? | select(.state != "PENDING")
-          | {who: (.author.login // "ghost"), at: .submittedAt, kind: "review", state: .state,
-             assoc: .authorAssociation, body: (.body // ""),
-             trivial: (.state == "COMMENTED" and ((.body // "") == ""))}),
-        ($threads[] | .isResolved as $res | .comments.nodes[]
-          | {who: (.author.login // "ghost"), at: .createdAt, kind: "inline", resolved: $res,
-             assoc: .authorAssociation})
-      ] as $ev
-    | [$v[0].commits[]? | {at: .committedDate, who: [.authors[]?.login]}] as $commits
-    | ([$ev[] | select(.who == $login) | .at] | latest) as $my_touch
-    | ([$ev[] | select(.who == $login and .kind == "review") | .at] | latest) as $my_review
-    | ([$ev[] | select(.who == $login) | .at] + [$commits[] | select(.who | index($login)) | .at]
-       | latest) as $my_activity
-    | ([$commits[] | .at] | latest) as $head
-    | [$ev[] | select(.who != $login and ((.trivial // false) | not)
-                      and ((.resolved // false) | not)
-                      and ((.who | isbot | not) or .kind == "inline"))] as $others
-    | ([$others[] | .at] | latest) as $last_other
-    | ([$others[] | select(.who | isbot) | .who] | unique) as $bots
-    | ([$ev[] | select(.who == $pr.author) | .at] + [$commits[] | select(.who | index($pr.author)) | .at]
-       | latest) as $author_last
-    # Another maintainer: not me, not the author, not a bot, with write-level
-    # association. Approvals and resolved threads leave nobody waiting on the author.
-    | [$ev[] | select(.who != $login and .who != $pr.author and (.who | isbot | not)
-                      and ((.trivial // false) | not) and .state != "APPROVED"
-                      and ((.resolved // false) | not)
-                      and (.assoc as $a | ["MEMBER", "OWNER", "COLLABORATOR"] | index($a)))]
-      as $maint
-    | ($maint | sort_by(.at) | last) as $maint_last
-    | ($maint_last.at) as $last_maint
-    | ([$last_maint, $author_last] | map(select(. != null)) | latest) as $quiet_since
-    | ([$maint[] | select(.kind != "inline"
-                          and (.body | test("@" + $login + "(?![A-Za-z0-9-])"; "i"))) | .who]
-       | unique) as $mentioners
-    | (($pr.roles | index("review-requested")) != null and ($mentioners | length) > 0) as $asked
-    | ($last_maint != null and ($now | secs) - ($quiet_since | secs) < 259200) as $recent
-    | ([$ev[] | select(.who == $login and .kind == "review")] | sort_by(.at) | last | .state)
-      as $my_review_state
-    # An approval leaves nothing for the author to answer, so silence after it
-    # is not staleness.
-    | ($my_review != null and $my_review_state != "APPROVED"
-       and ($now | secs) - ($my_review | secs) >= 604800
-       and ($author_last == null or $author_last < $my_review)) as $stale
-    | ([$checks.items[] | select(.bucket == "fail") | .name]) as $failing
-    | ($mine | not) as $theirs
-    | (if $mine then
-         (if $last_other != null and $last_other > ($my_activity // "") then "A" else null end)
-       elif $my_touch != null then
-         (if $head != null and $head > $my_touch then "B" else null end)
-       elif ($pr.isDraft | not) then "C"
-       else null end) as $bucket
-    | ($bucket == "C" and $recent and ($asked | not)) as $wait
-    | ($theirs and ($pr.isDraft | not) and (($failing | length) > 0 or $stale)) as $draftable
-    | (if $bucket == "A" then "comments"
-       elif $bucket == "B" then "review"
-       elif $bucket == "C" then (if $wait then "wait" else "review" end)
-       elif $draftable then "draft"
-       else null end) as $action
-    | {
-        repo: $pr.repo, number: $pr.number, title: $pr.title, author: $pr.author,
-        isDraft: $pr.isDraft, updatedAt: $pr.updatedAt, roles: $pr.roles,
-        bucket: $bucket, draft_candidate: $draftable, maintainer_wait: $wait,
-        head_sha: ($v[0].headRefOid // null), action: $action,
-        ci_awaiting: $awaiting,
-        ci_risk_paths: [$v[0].files[]?.path | select(test($risk_re))],
-        reasons: (
-          (if $bucket == "A" then
-             ["new feedback from " + ([$others[] | select(.at > ($my_activity // "")) | .who] | unique | join(", "))]
-           else [] end)
-          + (if $bucket == "B" then
-               [([$commits[] | select(.at > $my_touch)] | length | tostring) + " commits since my last review or comment"]
-             else [] end)
-          + (if $bucket == "B"
-                and ([$ev[] | select(.who == $login and .kind == "review")] | sort_by(.at) | last | .state) == "APPROVED"
-             then ["previously approved"] else [] end)
-          + (if $wait then
-               ["waiting on author: "
-                + (if $author_last != null and $author_last > $last_maint
-                   then "author active " + ($author_last | days_ago)
-                   else $maint_last.who + " engaged " + ($last_maint | days_ago) end)]
-             else [] end)
-          + (if $bucket == "C" and $last_maint != null and $asked then
-               ["review explicitly requested by " + ($mentioners | join(", "))]
-             elif $bucket == "C" and $last_maint != null and ($recent | not) then
-               [$maint_last.who + " engaged " + ($last_maint | days_ago) + "; author quiet 3+ days"]
-             else [] end)
-          + (if $bucket == "B" and $last_maint != null then
-               ["maintainer " + $maint_last.who + " also engaged " + ($last_maint | days_ago)]
-             else [] end)
-          + (if $bucket == "A" and ($bots | length) > 0
-             then ["bot review with inline comments from " + ($bots | join(", "))] else [] end)
-          + (if ($failing | length) > 0 then ["required checks failing: " + ($failing | join(", "))] else [] end)
-          + (if $theirs and $stale then ["no author activity for 7+ days after my review"] else [] end)
-          + (if $checks.state == "unavailable" then ["required checks unavailable"] else [] end)
-        ),
-        clone_path: null,
-        raw: {last_other_activity: $last_other, my_last_activity: $my_activity,
-              my_last_review: $my_review, my_last_touch: $my_touch,
-              head_commit: $head, last_maintainer_activity: $last_maint,
-              author_last_activity: $author_last}
-      }'
+  done
+  pids=()
 }
 
-# classify_all <prs-json> <now-utc>: classify every candidate, keep rows that
-# need attention, and sort by bucket then updatedAt (newest first).
+# parallel_map <fn> <items-json>: run "fn <item>" for each item of the JSON
+# array, at most PARALLEL at once, and print a JSON array of their outputs in
+# item order. Each output must be one JSON value. After a failure no new job
+# starts, and the function returns the failure (a rate limit first).
+parallel_map() {
+  local fn="$1" items="$2" dir item i=0 rc=0
+  local -a pids=() files=()
+  dir=$(mktemp -d "$WORKDIR/job.XXXXXX")
+  while IFS= read -r item; do
+    "$fn" "$item" >"$dir/$i" </dev/null &
+    pids+=("$!")
+    files+=("$dir/$i")
+    i=$((i + 1))
+    if ((${#pids[@]} >= PARALLEL)); then
+      reap_jobs
+      ((rc == 0)) || break
+    fi
+  done < <(jq -c '.[]' <<<"$items")
+  reap_jobs
+  ((rc == 0)) || return "$rc"
+  if ((i == 0)); then
+    echo '[]'
+    return 0
+  fi
+  jq -cs '.' "${files[@]}"
+}
+
+# load_cache <path>: print the snapshot cache. A missing or unreadable file, or
+# one written by another version or for another login, gives an empty cache.
+# Losing the cache only costs API calls, so it never fails the run. An empty
+# path (--no-cache) also gives an empty cache.
+load_cache() {
+  local path="$1"
+  if [[ -n "$path" && -f "$path" ]] &&
+    jq -ce --argjson v "$CACHE_VERSION" --arg login "$LOGIN" '
+      select(type == "object" and .version == $v and .login == $login
+             and (.prs | type) == "object" and (.closed | type) == "object")' \
+      "$path" 2>/dev/null; then
+    return 0
+  fi
+  jq -cn --argjson v "$CACHE_VERSION" --arg login "$LOGIN" \
+    '{version: $v, login: $login, prs: {}, closed: {}}'
+}
+
+# save_cache <path> <details-json> <closed-json>: write the cache for the PRs
+# seen this run, so PRs that left the searches drop out. A failed write only
+# warns.
+save_cache() {
+  local path="$1" tmp
+  [[ -n "$path" ]] || return 0
+  if ! mkdir -p "$(dirname "$path")" 2>/dev/null || ! tmp=$(mktemp "$path.XXXXXX" 2>/dev/null); then
+    echo "warning: could not write cache: $path" >&2
+    return 0
+  fi
+  # shellcheck disable=SC2016 # $v, $login, $closed are jq variables
+  if jq -c --argjson v "$CACHE_VERSION" --arg login "$LOGIN" --slurpfile closed <(printf '%s' "$3") '
+      def key: (.repo | ascii_downcase) + "#" + (.number | tostring);
+      {version: $v, login: $login,
+       prs: (map({key: key, value: {updatedAt, isDraft, fetched_at, facts}}) | from_entries),
+       closed: ($closed[0] | map({key: key, value: {state, closedAt, mergedBy}}) | from_entries)}' \
+    <<<"$2" >"$tmp" && mv "$tmp" "$path"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  echo "warning: could not write cache: $path" >&2
+}
+
+# fetch_closed <closed-row-json>: print the state, closedAt and merger of one
+# closed search hit.
+fetch_closed() {
+  local repo number view
+  repo=$(jq -r .repo <<<"$1") || return 1
+  number=$(jq -r .number <<<"$1") || return 1
+  view=$(run_gh pr view "$number" --repo "$repo" --json state,closedAt,mergedBy) || return $?
+  jq -c '{state, closedAt, mergedBy: (.mergedBy.login // null)}' <<<"$view"
+}
+
+# closed_details <closed-json> <cached-closed-json>: look up each recently
+# closed search hit and print them newest first, with state MERGED or CLOSED
+# and who merged it. A PR the cache already holds as closed is not read again.
+# A PR reopened since the search is dropped; the open searches report it.
+closed_details() {
+  local closed="$1" cached="$2" todo fetched
+  # shellcheck disable=SC2016 # $c is a jq variable
+  todo=$(jq -c --slurpfile c <(printf '%s' "$cached") '
+    def key: (.repo | ascii_downcase) + "#" + (.number | tostring);
+    [.[] | select($c[0][key] == null)]' <<<"$closed") || return 1
+  fetched=$(parallel_map fetch_closed "$todo") || return $?
+  # shellcheck disable=SC2016 # $c, $f are jq variables
+  jq -c --slurpfile c <(printf '%s' "$cached") --slurpfile f <(printf '%s' "$fetched") '
+    def key: (.repo | ascii_downcase) + "#" + (.number | tostring);
+    [foreach .[] as $pr (-1; if $c[0][$pr | key] == null then . + 1 else . end;
+       $pr + ($c[0][$pr | key] // $f[0][.]))]
+    | map(select(.state != "OPEN"))
+    | sort_by(.closedAt) | reverse' <<<"$closed"
+}
+
+# Fields read for every PR. Comments, reviews and commits keep their newest
+# 100, files and review threads their first 100.
+PR_FIELDS='headRefOid
+comments(last: 100) { nodes { author { login } authorAssociation createdAt body } }
+reviews(last: 100) { nodes { author { login } authorAssociation submittedAt state body } }
+commits(last: 100) { nodes { commit { committedDate authors(first: 10) { nodes { user { login } } } } } }
+files(first: 100) { nodes { path } }
+reviewThreads(first: 100) { nodes { isResolved comments(first: 100) { nodes { author { login } authorAssociation createdAt } } } }'
+
+# pr_batch_query <batch-json>: print one GraphQL query reading every PR of the
+# batch, aliased p0, p1, ... Owner, name and number travel as variables. Only
+# PRs that can be draft candidates (drafty) read the head's required checks.
+pr_batch_query() {
+  # shellcheck disable=SC2016 # $fields is a jq variable; $o0 and the like are GraphQL variables
+  jq -r --arg fields "$PR_FIELDS" '
+    "query reassessBatch("
+    + (to_entries | map("$o\(.key): String!, $r\(.key): String!, $n\(.key): Int!") | join(", "))
+    + ") {\n"
+    + (to_entries | map(
+        "p\(.key): repository(owner: $o\(.key), name: $r\(.key)) { pullRequest(number: $n\(.key)) {\n"
+        + $fields + "\n"
+        + (if .value.drafty then
+             "head: commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { "
+             + "pageInfo { hasNextPage } nodes { __typename "
+             + "... on CheckRun { name status conclusion isRequired(pullRequestNumber: $n\(.key)) } "
+             + "... on StatusContext { context state isRequired(pullRequestNumber: $n\(.key)) } "
+             + "} } } } } }\n"
+           else "" end)
+        + "} }") | join("\n"))
+    + "\n}"' <<<"$1"
+}
+
+# Turn one GraphQL pullRequest node into the facts the classifier reads.
+# Required checks get gh pr checks buckets (pass, fail, pending, skipping,
+# cancel). A head with more than 100 checks is marked paged and read with gh
+# pr checks instead.
+# shellcheck disable=SC2016 # jq program; $names are jq variables
+FACTS_JQ='
+def checks_of:
+  if has("head") | not then {state: "skipped", items: []}
+  else (.head.nodes[0].commit.statusCheckRollup // null) as $r
+    | if $r == null then {state: "ok", items: []}
+      elif ($r.contexts.pageInfo.hasNextPage // false) then {state: "paged", items: []}
+      else {state: "ok", items: [$r.contexts.nodes[]? | select(.isRequired)
+        | ((if .__typename == "CheckRun"
+            then (if .status == "COMPLETED" then .conclusion else .status end)
+            else .state end) // "") as $s
+        | {name: (.name // .context),
+           bucket: (if $s == "SUCCESS" then "pass"
+                    elif $s == "SKIPPED" or $s == "NEUTRAL" then "skipping"
+                    elif (["ERROR", "FAILURE", "TIMED_OUT", "ACTION_REQUIRED"] | index($s)) != null then "fail"
+                    elif $s == "CANCELLED" then "cancel"
+                    else "pending" end)}]}
+      end
+  end;
+def facts:
+  if . == null then error("pull request not found") else . end
+  | {head_sha: .headRefOid,
+     comments: [.comments.nodes[]?], reviews: [.reviews.nodes[]?],
+     commits: [.commits.nodes[]? | .commit
+               | {committedDate, authors: [.authors.nodes[]? | {login: .user.login}]}],
+     files: [.files.nodes[]?.path], threads: [.reviewThreads.nodes[]?],
+     checks: checks_of, awaiting: []};
+'
+
+# fetch_pr_batch <batch-json>: read every PR of the batch in one GraphQL call
+# and print a JSON array of their facts, in batch order.
+fetch_pr_batch() {
+  local batch="$1" query out repo number i=0
+  local -a args=()
+  query=$(pr_batch_query "$batch") || return 1
+  while IFS=$'\t' read -r repo number; do
+    args+=(-f "o$i=${repo%%/*}" -f "r$i=${repo#*/}" -F "n$i=$number")
+    i=$((i + 1))
+  done < <(jq -r '.[] | [.repo, (.number | tostring)] | @tsv' <<<"$batch")
+  out=$(run_gh api graphql -f query="$query" "${args[@]}") || return $?
+  # shellcheck disable=SC2016 # $n is a jq variable
+  jq -c --argjson n "$i" "$FACTS_JQ"'[range($n) as $k | .data["p\($k)"].pullRequest | facts]' \
+    <<<"$out" || return "$EX_GENERIC"
+}
+
+# required_checks <repo> <number>: print {state, items} from gh pr checks.
+# Used only for a head with more than 100 checks.
+required_checks() {
+  local out errf
+  errf=$(mktemp)
+  # gh pr checks exits non-zero for failing or pending checks, so judge by
+  # the JSON on stdout, not the exit code.
+  out=$(gh pr checks "$2" --repo "$1" --required --json name,bucket 2>"$errf") || true
+  if jq -e 'type == "array"' >/dev/null 2>&1 <<<"$out"; then
+    jq -c '{state: "ok", items: .}' <<<"$out"
+  elif grep -Eqi 'no (required )?checks reported' "$errf"; then
+    echo '{"state": "ok", "items": []}'
+  elif grep -Eqi "$RATE_LIMIT_RE" "$errf"; then
+    rm -f "$errf"
+    echo "rate limited: gh pr checks $2" >&2
+    return "$EX_RATE_LIMIT"
+  else
+    echo '{"state": "unavailable", "items": []}'
+  fi
+  rm -f "$errf"
+}
+
+# fetch_awaiting <item-json>: print the IDs of CI runs at the item's head SHA
+# that wait for maintainer approval (fork PRs).
+fetch_awaiting() {
+  local repo sha runs
+  repo=$(jq -r .repo <<<"$1") || return 1
+  sha=$(jq -r .head_sha <<<"$1") || return 1
+  runs=$(run_gh api "repos/$repo/actions/runs?head_sha=$sha&status=action_required") || return $?
+  jq -c 'if type == "object" then [.workflow_runs[]?.id] else [] end' <<<"$runs"
+}
+
+# fetch_details <misses-json>: print the facts of each PR in misses, in order.
+# Misses are {repo, number, drafty, theirs}. Batches run in parallel; then
+# paged checks fall back to gh pr checks, and other people's PRs look up CI
+# runs waiting for approval, in parallel.
+fetch_details() {
+  local misses="$1" batches facts i repo number checks awaiting
+  # shellcheck disable=SC2016 # $n is a jq variable
+  batches=$(jq -c --argjson n "$BATCH_SIZE" '[range(0; length; $n) as $i | .[$i:$i + $n]]' <<<"$misses")
+  facts=$(parallel_map fetch_pr_batch "$batches") || return $?
+  facts=$(jq -c 'add // []' <<<"$facts")
+  while IFS=$'\t' read -r i repo number; do
+    checks=$(required_checks "$repo" "$number") || return $?
+    # shellcheck disable=SC2016 # $i, $c are jq variables
+    facts=$(jq -c --argjson i "$i" --argjson c "$checks" '.[$i].checks = $c' <<<"$facts")
+  done < <(jq -r --slurpfile m <(printf '%s' "$misses") '
+    to_entries[] | select(.value.checks.state == "paged")
+    | [.key, $m[0][.key].repo, ($m[0][.key].number | tostring)] | @tsv' <<<"$facts")
+  # shellcheck disable=SC2016 # $m is a jq variable
+  awaiting=$(parallel_map fetch_awaiting "$(jq -c --slurpfile m <(printf '%s' "$misses") '
+    [to_entries[] | select($m[0][.key].theirs and .value.head_sha != null)
+     | {repo: $m[0][.key].repo, head_sha: .value.head_sha}]' <<<"$facts")") || return $?
+  # shellcheck disable=SC2016 # $m, $a are jq variables
+  jq -c --slurpfile m <(printf '%s' "$misses") --slurpfile a <(printf '%s' "$awaiting") '
+    [to_entries[] | select($m[0][.key].theirs and .value.head_sha != null) | .key] as $idx
+    | reduce range($idx | length) as $j (.; .[$idx[$j]].awaiting = $a[0][$j])' <<<"$facts"
+}
+
+# detail_all <prs-json> <cache-json> <now-utc>: attach facts and fetched_at to
+# every candidate. A cached entry is reused when its updatedAt and isDraft
+# match the search row and, for someone else's PR, it is younger than
+# CHECKS_TTL. Everything else is read from GitHub.
+detail_all() {
+  local planned misses fetched
+  # shellcheck disable=SC2016 # all $names are jq variables
+  planned=$(jq -c --slurpfile cache <(printf '%s' "$2") --arg now "$3" --arg login "$LOGIN" \
+    --argjson ttl "$CHECKS_TTL" '
+    ($cache[0].prs // {}) as $c
+    | map(((.repo | ascii_downcase) + "#" + (.number | tostring)) as $k
+        | (.author != $login) as $theirs
+        | $c[$k] as $e
+        | (try (($now | fromdateiso8601) - ($e.fetched_at | fromdateiso8601)) catch null) as $age
+        | . + {theirs: $theirs, drafty: ($theirs and (.isDraft | not)),
+               hit: (if $e != null and $e.updatedAt == .updatedAt and $e.isDraft == .isDraft
+                        and ($e.facts | type) == "object"
+                        and (($theirs | not) or ($age != null and $age >= 0 and $age < $ttl))
+                     then $e else null end)})' <<<"$1") || return 1
+  misses=$(jq -c '[.[] | select(.hit == null) | {repo, number, drafty, theirs}]' <<<"$planned")
+  fetched=$(fetch_details "$misses") || return $?
+  # shellcheck disable=SC2016 # $f, $now are jq variables
+  jq -c --slurpfile f <(printf '%s' "$fetched") --arg now "$3" '
+    [foreach .[] as $p (-1; if $p.hit == null then . + 1 else . end;
+       ($p | del(.hit, .theirs, .drafty))
+       + (if $p.hit != null then {facts: $p.hit.facts, fetched_at: $p.hit.fetched_at}
+          else {facts: $f[0][.], fetched_at: $now} end))]' <<<"$planned"
+}
+
+# Classify one candidate (with its facts) into its row.
+# shellcheck disable=SC2016 # jq program; $names are jq variables
+CLASSIFY_JQ='
+def isbot: endswith("[bot]");
+def latest: if length == 0 then null else max end;
+def secs: fromdateiso8601;
+def days_ago: ((($now | secs) - secs) / 86400 | floor | tostring) + " days ago";
+def classify:
+  . as $pr
+  | $pr.facts as $f
+  | ($pr.author == $login) as $mine
+  | [
+      ($f.comments[]? | {who: (.author.login // "ghost"), at: .createdAt, kind: "comment",
+                         assoc: .authorAssociation, body: (.body // "")}),
+      ($f.reviews[]? | select(.state != "PENDING")
+        | {who: (.author.login // "ghost"), at: .submittedAt, kind: "review", state: .state,
+           assoc: .authorAssociation, body: (.body // ""),
+           trivial: (.state == "COMMENTED" and ((.body // "") == ""))}),
+      ($f.threads[]? | .isResolved as $res | .comments.nodes[]?
+        | {who: (.author.login // "ghost"), at: .createdAt, kind: "inline", resolved: $res,
+           assoc: .authorAssociation})
+    ] as $ev
+  | [$f.commits[]? | {at: .committedDate, who: [.authors[]?.login]}] as $commits
+  | ([$ev[] | select(.who == $login) | .at] | latest) as $my_touch
+  | ([$ev[] | select(.who == $login and .kind == "review") | .at] | latest) as $my_review
+  | ([$ev[] | select(.who == $login) | .at] + [$commits[] | select(.who | index($login)) | .at]
+     | latest) as $my_activity
+  | ([$commits[] | .at] | latest) as $head
+  | [$ev[] | select(.who != $login and ((.trivial // false) | not)
+                    and ((.resolved // false) | not)
+                    and ((.who | isbot | not) or .kind == "inline"))] as $others
+  | ([$others[] | .at] | latest) as $last_other
+  | ([$others[] | select(.who | isbot) | .who] | unique) as $bots
+  | ([$ev[] | select(.who == $pr.author) | .at] + [$commits[] | select(.who | index($pr.author)) | .at]
+     | latest) as $author_last
+  # Another maintainer: not me, not the author, not a bot, with write-level
+  # association. Approvals and resolved threads leave nobody waiting on the author.
+  | [$ev[] | select(.who != $login and .who != $pr.author and (.who | isbot | not)
+                    and ((.trivial // false) | not) and .state != "APPROVED"
+                    and ((.resolved // false) | not)
+                    and (.assoc as $a | ["MEMBER", "OWNER", "COLLABORATOR"] | index($a)))]
+    as $maint
+  | ($maint | sort_by(.at) | last) as $maint_last
+  | ($maint_last.at) as $last_maint
+  | ([$last_maint, $author_last] | map(select(. != null)) | latest) as $quiet_since
+  | ([$maint[] | select(.kind != "inline"
+                        and (.body | test("@" + $login + "(?![A-Za-z0-9-])"; "i"))) | .who]
+     | unique) as $mentioners
+  | (($pr.roles | index("review-requested")) != null and ($mentioners | length) > 0) as $asked
+  | ($last_maint != null and ($now | secs) - ($quiet_since | secs) < 259200) as $recent
+  | ([$ev[] | select(.who == $login and .kind == "review")] | sort_by(.at) | last | .state)
+    as $my_review_state
+  # An approval leaves nothing for the author to answer, so silence after it
+  # is not staleness.
+  | ($my_review != null and $my_review_state != "APPROVED"
+     and ($now | secs) - ($my_review | secs) >= 604800
+     and ($author_last == null or $author_last < $my_review)) as $stale
+  | ($f.checks // {state: "skipped", items: []}) as $checks
+  | ([$checks.items[]? | select(.bucket == "fail") | .name] | unique) as $failing
+  | ($mine | not) as $theirs
+  | (if $mine then
+       (if $last_other != null and $last_other > ($my_activity // "") then "A" else null end)
+     elif $my_touch != null then
+       (if $head != null and $head > $my_touch then "B" else null end)
+     elif ($pr.isDraft | not) then "C"
+     else null end) as $bucket
+  | ($bucket == "C" and $recent and ($asked | not)) as $wait
+  | ($theirs and ($pr.isDraft | not) and (($failing | length) > 0 or $stale)) as $draftable
+  | (if $bucket == "A" then "comments"
+     elif $bucket == "B" then "review"
+     elif $bucket == "C" then (if $wait then "wait" else "review" end)
+     elif $draftable then "draft"
+     else null end) as $action
+  | {
+      repo: $pr.repo, number: $pr.number, title: $pr.title, author: $pr.author,
+      isDraft: $pr.isDraft, updatedAt: $pr.updatedAt, roles: $pr.roles,
+      bucket: $bucket, draft_candidate: $draftable, maintainer_wait: $wait,
+      head_sha: ($f.head_sha // null), action: $action,
+      ci_awaiting: ($f.awaiting // []),
+      ci_risk_paths: [$f.files[]? | select(test($risk_re))],
+      reasons: (
+        (if $bucket == "A" then
+           ["new feedback from " + ([$others[] | select(.at > ($my_activity // "")) | .who] | unique | join(", "))]
+         else [] end)
+        + (if $bucket == "B" then
+             [([$commits[] | select(.at > $my_touch)] | length | tostring) + " commits since my last review or comment"]
+           else [] end)
+        + (if $bucket == "B" and $my_review_state == "APPROVED"
+           then ["previously approved"] else [] end)
+        + (if $wait then
+             ["waiting on author: "
+              + (if $author_last != null and $author_last > $last_maint
+                 then "author active " + ($author_last | days_ago)
+                 else $maint_last.who + " engaged " + ($last_maint | days_ago) end)]
+           else [] end)
+        + (if $bucket == "C" and $last_maint != null and $asked then
+             ["review explicitly requested by " + ($mentioners | join(", "))]
+           elif $bucket == "C" and $last_maint != null and ($recent | not) then
+             [$maint_last.who + " engaged " + ($last_maint | days_ago) + "; author quiet 3+ days"]
+           else [] end)
+        + (if $bucket == "B" and $last_maint != null then
+             ["maintainer " + $maint_last.who + " also engaged " + ($last_maint | days_ago)]
+           else [] end)
+        + (if $bucket == "A" and ($bots | length) > 0
+           then ["bot review with inline comments from " + ($bots | join(", "))] else [] end)
+        + (if ($failing | length) > 0 then ["required checks failing: " + ($failing | join(", "))] else [] end)
+        + (if $theirs and $stale then ["no author activity for 7+ days after my review"] else [] end)
+        + (if $checks.state == "unavailable" then ["required checks unavailable"] else [] end)
+      ),
+      clone_path: null,
+      raw: {last_other_activity: $last_other, my_last_activity: $my_activity,
+            my_last_review: $my_review, my_last_touch: $my_touch,
+            head_commit: $head, last_maintainer_activity: $last_maint,
+            author_last_activity: $author_last}
+    };
+'
+
+# classify_all <details-json> <now-utc>: classify every candidate in one jq
+# run, keep rows that need attention, and sort by bucket then updatedAt
+# (newest first).
 classify_all() {
-  local prs="$1" now="$2" rows="[]" pr row
-  while IFS= read -r pr; do
-    row=$(classify_pr "$pr" "$now") || return $?
-    rows=$(jq -c --argjson row "$row" '. + [$row]' <<<"$rows") || return 1
-  done < <(jq -c '.[]' <<<"$prs")
-  jq -c '
+  # shellcheck disable=SC2016 # the jq program reads $login, $now, $risk_re
+  jq -c --arg login "$LOGIN" --arg now "$2" --arg risk_re "$CI_RISK_RE" "$CLASSIFY_JQ"'
     def rank: {"A": 0, "B": 1, "C": 2}[.bucket // ""] // 3;
-    map(select(.bucket != null or .draft_candidate))
-    | sort_by(.updatedAt) | reverse | sort_by(rank)' <<<"$rows"
+    map(classify)
+    | map(select(.bucket != null or .draft_candidate))
+    | sort_by(.updatedAt) | reverse | sort_by(rank)' <<<"$1"
 }
 
 AUTO_ACTIONS='["review", "comments"]'
@@ -600,8 +834,9 @@ sync_all() {
 
 main() {
   local repo="" config="" dump_config=0 dump_queries=0 cfg queries found now prs syncs top
-  local window="3d" window_secs since closed memo applied max_auto=5
+  local window="3d" window_secs since closed memo applied max_auto=5 cache details
   local state="${XDG_STATE_HOME:-$HOME/.local/state}/jmeridth-skills/reassess-acted.json"
+  local cache_path="${XDG_STATE_HOME:-$HOME/.local/state}/jmeridth-skills/reassess-cache.json"
   local -a record=()
   while (($#)); do
     case "$1" in
@@ -625,6 +860,11 @@ main() {
         max_auto="${2:?--max-auto needs a number}"
         shift
         ;;
+      --cache)
+        cache_path="${2:?--cache needs a path}"
+        shift
+        ;;
+      --no-cache) cache_path="" ;;
       --record)
         (($# >= 4)) || {
           echo "--record needs OWNER/REPO#N ACTION HEAD_SHA" >&2
@@ -693,9 +933,14 @@ main() {
     return 0
   fi
   memo=$(load_memo "$state")
+  WORKDIR=$(mktemp -d)
+  trap 'rm -rf "$WORKDIR"' EXIT
+  cache=$(load_cache "$cache_path")
   found=$(discover "$cfg" "$queries")
-  closed=$(closed_details "$(jq -c .closed <<<"$found")")
-  prs=$(classify_all "$(jq -c .prs <<<"$found")" "$now")
+  closed=$(closed_details "$(jq -c .closed <<<"$found")" "$(jq -c .closed <<<"$cache")")
+  details=$(detail_all "$(jq -c .prs <<<"$found")" "$cache" "$now")
+  save_cache "$cache_path" "$details" "$closed"
+  prs=$(classify_all "$details" "$now")
   applied=$(apply_memo "$prs" "$memo" "$((10#$max_auto))")
   prs=$(jq -c .prs <<<"$applied")
   syncs=$(sync_all "$cfg" "$prs")

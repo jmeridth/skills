@@ -157,12 +157,13 @@ reasons_of() { jq -r '.prs[0].reasons | join(" | ")' <<<"$output"; }
   [[ "$(jq -r '.prs[0].reasons | join(" ")' <<<"$output")" == *"build"* ]]
 }
 
-@test "failing checks are read even when gh pr checks exits non-zero" {
+@test "over 100 checks falls back to gh pr checks, read even when it exits non-zero" {
   pr 3 carol
   publish
   view 3 "[]" "[]" "[$(cm carol 2026-10-28T00:00:00Z)]"
   threads 3 "[]"
   checks 3 '[{"name":"build","bucket":"fail"}]'
+  : >"$GH_STUB_DIR/pr_checks__3.paged"
   echo 1 >"$GH_STUB_DIR/pr_checks__3.exit"
   run_repo o/r
   [ "$(jq -r '.prs[0].draft_candidate' <<<"$output")" = "true" ]
@@ -201,14 +202,16 @@ reasons_of() { jq -r '.prs[0].reasons | join(" | ")' <<<"$output"; }
   run_repo o/r
   [ "$(jq '.prs | length' <<<"$output")" -eq 2 ]
   [ "$(jq '[.prs[] | select(.draft_candidate)] | length' <<<"$output")" -eq 0 ]
+  run ! grep -q "isRequired" "$GH_STUB_DIR/calls.log"
   run ! grep -q "pr checks" "$GH_STUB_DIR/calls.log"
 }
 
-@test "required-checks error skips the flag and is noted" {
+@test "required-checks error on the fallback skips the flag and is noted" {
   pr 3 carol
   publish
   view 3 "[]" "[]" "[$(cm carol 2026-10-28T00:00:00Z)]"
   threads 3 "[]"
+  : >"$GH_STUB_DIR/pr_checks__3.paged"
   : >"$GH_STUB_DIR/pr_checks__3.fail"
   run_repo o/r
   [ "$(jq -r '.prs[0].draft_candidate' <<<"$output")" = "false" ]
@@ -220,10 +223,32 @@ reasons_of() { jq -r '.prs[0].reasons | join(" | ")' <<<"$output"; }
   publish
   view 3 "[]" "[]" "[$(cm carol 2026-10-28T00:00:00Z)]"
   threads 3 "[]"
+  : >"$GH_STUB_DIR/pr_checks__3.paged"
   echo "no required checks reported on the 'topic' branch" >"$GH_STUB_DIR/pr_checks__3.fail"
   run_repo o/r
   [ "$(jq -r '.prs[0].draft_candidate' <<<"$output")" = "false" ]
   [[ "$(jq -r '.prs[0].reasons | join(" ")' <<<"$output")" != *"unavailable"* ]]
+}
+
+@test "a branch with no checks at all is not reported as unavailable" {
+  pr 3 carol
+  publish
+  view 3 "[]" "[]" "[$(cm carol 2026-10-28T00:00:00Z)]"
+  threads 3 "[]"
+  : >"$GH_STUB_DIR/pr_checks__3.paged"
+  echo "no checks reported on the 'topic' branch" >"$GH_STUB_DIR/pr_checks__3.fail"
+  run_repo o/r
+  [[ "$(jq -r '.prs[0].reasons | join(" ")' <<<"$output")" != *"unavailable"* ]]
+}
+
+@test "a head with no checks in GraphQL is not reported as unavailable" {
+  pr 3 carol
+  publish
+  view 3 "[]" "[]" "[$(cm carol 2026-10-28T00:00:00Z)]"
+  threads 3 "[]"
+  run_repo o/r
+  [ "$(jq -r '.prs[0].draft_candidate' <<<"$output")" = "false" ]
+  [ "$(jq -c '.prs[0].reasons' <<<"$output")" = "[]" ]
 }
 
 @test "sorted by bucket then updatedAt, newest first" {
@@ -248,7 +273,7 @@ reasons_of() { jq -r '.prs[0].reasons | join(" | ")' <<<"$output"; }
 @test "rate limit during detail fetch exits 3 with empty stdout" {
   pr 3 carol
   publish
-  GH_STUB_FAIL_MATCH="pr view" run_repo o/r
+  GH_STUB_FAIL_MATCH="api graphql" run_repo o/r
   [ "$status" -eq 3 ]
   [ -z "$output" ]
 }
@@ -405,6 +430,10 @@ reasons_of() { jq -r '.prs[0].reasons | join(" | ")' <<<"$output"; }
   threads 3 "[]"
   run_repo o/r
   [ "$(wait_of)" = "false" ]
+  # A new comment moves updatedAt, which is what makes the cache read it again.
+  rows=()
+  pr 3 carol false 2026-10-30T00:00:01Z
+  publish
   view 3 "[$(c dave 2026-10-28T00:00:01Z MEMBER)]" "[]" "[$(cm carol 2026-10-20T00:00:00Z)]"
   run_repo o/r
   [ "$(wait_of)" = "true" ]
