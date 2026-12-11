@@ -43,6 +43,8 @@ The recently closed window defaults to 3 days. Pass `--closed-since 24h` (or `7d
 
 The script also reads a memo of actions already taken, at `${XDG_STATE_HOME:-~/.local/state}/jmeridth-skills/reassess-acted.json` by default (`--state PATH` overrides it). The memo keys each PR by head SHA, so a row acted on at its current head is never auto-run again until the author pushes. At most 5 rows get `auto: true` per run (`--max-auto N` changes that, and the user's number wins). The rest are counted in `deferred` and come up on the next run. Pass a different `--max-auto` only when the user asks.
 
+The script keeps a snapshot cache of what GitHub returned for each PR, at `${XDG_STATE_HOME:-~/.local/state}/jmeridth-skills/reassess-cache.json` (`--cache PATH` overrides it). The searches still run every time. A PR whose `updatedAt` and draft flag have not moved since the last run is not read again, except that someone else's PR is read again after 30 minutes, because CI results do not move `updatedAt`. A closed PR is read once. The buckets are recomputed from the cached facts on every run, so the 3-day and 7-day rules follow the clock. Deleting the cache is always safe. Pass `--no-cache` only when the user asks, or when a row looks stale.
+
 Exit codes:
 
 - `0`: success
@@ -199,7 +201,7 @@ Everything else is not a ping: clean reviews with no findings, acted rows, wait 
 - Auto mode never approves PRs, requests changes, resolves threads or drafts a PR. Those stay behind the `review` and `pr-comments` gates or need a row number with `draft`. On its own it only posts review comments through the `review` skill and approves waiting CI runs on a diff scanned as SAFE at its current head
 - Never edit the memo by hand. Use `--record`
 - Always use the authenticated login (the script reads it from `gh api user`), never assume the username
-- **Fresh queries every invocation**: run the script again on every invocation. Never carry forward bucket assignments or "unchanged since" judgments from an earlier run in the same session; human activity between runs (an approval, a review, a push) is exactly what this workflow exists to catch. Audit: a run whose transcript reuses a prior run's table without re-running the script is invalid
+- **Fresh queries every invocation**: run the script again on every invocation. Never carry forward bucket assignments or "unchanged since" judgments from an earlier run in the same session; human activity between runs (an approval, a review, a push) is exactly what this workflow exists to catch. Audit: a run whose transcript reuses a prior run's table without re-running the script is invalid. The script's own cache does not break this rule: it is keyed by each PR's `updatedAt` from that run's searches
 - `refresh` runs only when the user asks. A recurring check can wrap `reassess` or `reassess refresh` with `/loop` or `/schedule`. The memo keeps the ticks from redoing work
 - Always ignore resolved review threads when deciding whether a PR has new activity (the script already does)
 - Timestamps compare in UTC as the API returns them; do not parse them into local time
