@@ -185,6 +185,10 @@ Reading the answer:
 
 When several rows get `review`, the `review` skill can run them concurrently in separate orchestrator subagents.
 
+### Sweep issues when asked
+
+When the user asks reassess to also sweep issues (for example "reassess owner/repo and sweep issues", or a loop prompt that says so), run the `issue-dedupe` skill for each repo in scope after step 5 starts its auto rows. Fold its ask-first cases into this run's single ping. Never sweep issues unless asked.
+
 ### When to ping the operator
 
 Ping only when blocked, and batch every ping from one run into a single message. Blocked means one of:

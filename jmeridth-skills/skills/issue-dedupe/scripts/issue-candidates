@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# Gather the facts the issue-dedupe skill needs to find duplicate issues:
+# every open issue in a repo with its author, linked and mentioned PRs, and
+# claims, plus which issues are new since the last sweep. Prints JSON. It
+# never comments on, labels or closes anything.
+set -euo pipefail
+
+EX_GENERIC=1
+EX_RATE_LIMIT=3
+EX_UNAUTH=4
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  issue-candidates [--state PATH] [--also OWNER/REPO]... OWNER/REPO
+  issue-candidates [--state PATH] --mark-swept OWNER/REPO TIMESTAMP
+  issue-candidates --help
+
+Prints one JSON object for OWNER/REPO:
+
+  repo, now, last_swept (or null), new (issue numbers created after
+  last_swept, or every open issue on the first sweep), issues (each open
+  issue, oldest first), related (open issues of each --also repo, for
+  cross-repo duplicates: number, title, url, createdAt, author).
+
+Each issue carries number, title, url, body (first 2000 characters),
+author, maintainer (author is MEMBER, OWNER or COLLABORATOR), createdAt,
+labels, linked_prs (open PRs that close it), mentioned_prs (other open PRs
+that reference it), and claims (assignees, and comments that read like
+"I'd like to work on this").
+
+--state is the sweep memo. Default:
+${XDG_STATE_HOME:-~/.local/state}/jmeridth-skills/issue-dedupe.json.
+
+--mark-swept records TIMESTAMP (the "now" from the run you acted on) as the
+repo's last sweep, so the next run reports only issues created after it.
+
+Exit codes: 1 generic, 3 rate limit, 4 gh not authenticated.
+USAGE
+}
+
+RATE_LIMIT_RE='rate limit|HTTP 429|too many requests'
+REPO_RE='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+TS_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+
+# Comments that claim an issue. Matched case-insensitively.
+CLAIM_RE="assign (it |this )?(to )?me|i('d| would) (like|love) to (work|take|pick)|i('ll| will) (take|work on|pick)|can i (work|take|pick)|(i'm|i am) working on (this|it)|i('ve| have) started"
+
+die() {
+  echo "$1" >&2
+  exit "${2:-$EX_GENERIC}"
+}
+
+require_auth() {
+  if ! gh auth status --hostname "${GH_HOST:-github.com}" --active >/dev/null 2>&1; then
+    die "gh is not authenticated; run: gh auth login" "$EX_UNAUTH"
+  fi
+}
+
+# run_gh <gh args...>: print gh's stdout. On failure print its stderr and
+# exit 3 for a rate limit, else 1.
+run_gh() {
+  local err out
+  err=$(mktemp)
+  if out=$(gh "$@" 2>"$err"); then
+    rm -f "$err"
+    printf '%s\n' "$out"
+    return 0
+  fi
+  if grep -Eqi "$RATE_LIMIT_RE" "$err"; then
+    rm -f "$err"
+    die "rate limited: gh $1 $2" "$EX_RATE_LIMIT"
+  fi
+  cat "$err" >&2
+  rm -f "$err"
+  die "gh $1 $2 failed"
+}
+
+# shellcheck disable=SC2016 # GraphQL variables, not shell expansions
+ISSUES_QUERY='query issueDedupe($owner: String!, $name: String!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    issues(states: OPEN, first: 50, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title body url createdAt authorAssociation
+        author { login }
+        assignees(first: 10) { nodes { login } }
+        labels(first: 20) { nodes { name } }
+        comments(last: 50) { nodes { author { login } createdAt body } }
+        closedByPullRequestsReferences(first: 10, includeClosedPrs: false) {
+          nodes { number url isDraft createdAt author { login } repository { nameWithOwner } }
+        }
+        timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 20) {
+          nodes { ... on CrossReferencedEvent { source { ... on PullRequest {
+            number url state isDraft createdAt author { login } repository { nameWithOwner }
+          } } } }
+        }
+      }
+    }
+  }
+}'
+
+# fetch_issues <owner/repo>: print the repo's open issues, normalized, as a
+# JSON array, oldest first.
+fetch_issues() {
+  local raw
+  raw=$(run_gh api graphql --paginate -f query="$ISSUES_QUERY" \
+    -F owner="${1%%/*}" -F name="${1#*/}") || exit $?
+  # shellcheck disable=SC2016 # $re is a jq variable
+  jq -s --arg re "$CLAIM_RE" '
+    def pr: {repo: .repository.nameWithOwner, number, url, isDraft,
+             author: (.author.login // "ghost"), createdAt};
+    [.[].data.repository.issues.nodes[]]
+    | map(
+        ([.closedByPullRequestsReferences.nodes[] | pr]) as $linked
+        | {
+            number, title, url,
+            body: ((.body // "")[0:2000]),
+            author: (.author.login // "ghost"),
+            maintainer: (.authorAssociation | IN("MEMBER", "OWNER", "COLLABORATOR")),
+            createdAt,
+            labels: [.labels.nodes[].name],
+            linked_prs: $linked,
+            mentioned_prs: (
+              [.timelineItems.nodes[].source
+               | select(type == "object" and .number != null and .state == "OPEN") | pr]
+              | unique_by([.repo, .number])
+              | map(select([.repo, .number] as $k | $linked | any([.repo, .number] == $k) | not))
+            ),
+            claims: (
+              [.assignees.nodes[] | {login, via: "assignee", at: null, text: null}]
+              + [.comments.nodes[] | select((.body // "") | test($re; "i"))
+                 | {login: (.author.login // "ghost"), via: "comment", at: .createdAt,
+                    text: (.body[0:200])}]
+            )
+          })
+    | sort_by(.createdAt)' <<<"$raw"
+}
+
+state_path() {
+  printf '%s\n' "${STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/jmeridth-skills/issue-dedupe.json}"
+}
+
+read_state() {
+  local path
+  path=$(state_path)
+  if [[ -f "$path" ]] && jq -e 'type == "object"' "$path" >/dev/null 2>&1; then
+    cat "$path"
+  else
+    echo '{}'
+  fi
+}
+
+mark_swept() {
+  local repo="$1" ts="$2" path tmp
+  [[ "$repo" =~ $REPO_RE ]] || die "--mark-swept expects OWNER/REPO, got: $repo"
+  [[ "$ts" =~ $TS_RE ]] || die "--mark-swept expects a UTC timestamp like 2026-12-14T15:00:00Z, got: $ts"
+  path=$(state_path)
+  mkdir -p "$(dirname "$path")"
+  tmp=$(mktemp "$path.XXXXXX")
+  read_state | jq --arg r "$repo" --arg t "$ts" '.[$r].last_swept = $t' >"$tmp"
+  mv "$tmp" "$path"
+}
+
+main() {
+  local repo="" mark=() also=()
+  STATE=""
+  while (($#)); do
+    case "$1" in
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --state)
+        [[ $# -ge 2 ]] || die "--state needs a path"
+        STATE="$2"
+        shift 2
+        ;;
+      --also)
+        [[ $# -ge 2 && "$2" =~ $REPO_RE ]] || die "--also expects OWNER/REPO"
+        also+=("$2")
+        shift 2
+        ;;
+      --mark-swept)
+        [[ $# -ge 3 ]] || die "--mark-swept needs OWNER/REPO and TIMESTAMP"
+        mark=("$2" "$3")
+        shift 3
+        ;;
+      -*) die "unknown flag: $1" ;;
+      *)
+        [[ -z "$repo" ]] || die "only one OWNER/REPO is allowed"
+        repo="$1"
+        shift
+        ;;
+    esac
+  done
+
+  if ((${#mark[@]})); then
+    mark_swept "${mark[@]}"
+    exit 0
+  fi
+
+  [[ -n "$repo" ]] || {
+    usage >&2
+    exit "$EX_GENERIC"
+  }
+  [[ "$repo" =~ $REPO_RE ]] || die "expected OWNER/REPO, got: $repo"
+  require_auth
+
+  local now issues last related='[]' other other_issues
+  now=${ISSUE_DEDUPE_NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
+  issues=$(fetch_issues "$repo") || exit $?
+  last=$(read_state | jq -c --arg r "$repo" '.[$r].last_swept // null')
+  for other in ${also[@]+"${also[@]}"}; do
+    other_issues=$(fetch_issues "$other") || exit $?
+    related=$(jq -c --arg r "$other" --argjson i "$other_issues" \
+      '. + [{repo: $r, issues: [$i[] | {number, title, url, createdAt, author}]}]' <<<"$related")
+  done
+
+  jq -n --arg repo "$repo" --arg now "$now" --argjson last "$last" \
+    --argjson issues "$issues" --argjson related "$related" '{
+      repo: $repo, now: $now, last_swept: $last,
+      new: [$issues[] | select($last == null or .createdAt > $last) | .number],
+      issues: $issues, related: $related
+    }'
+}
+
+main "$@"

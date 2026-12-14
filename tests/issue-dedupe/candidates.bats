@@ -1,0 +1,153 @@
+#!/usr/bin/env bats
+
+bats_require_minimum_version 1.5.0
+load helpers
+
+setup() {
+  setup_stub
+}
+
+run_script() {
+  run --separate-stderr "$SCRIPT" "$@"
+}
+
+@test "--help prints usage" {
+  run_script --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"issue-candidates [--state PATH]"* ]]
+}
+
+@test "rejects a malformed repo" {
+  run_script not-a-repo
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"expected OWNER/REPO"* ]]
+}
+
+@test "exits 4 when gh is not authenticated" {
+  GH_STUB_UNAUTH=1 run_script o/r
+  [ "$status" -eq 4 ]
+  [[ "$stderr" == *"gh auth login"* ]]
+}
+
+@test "exits 3 on a rate limit" {
+  GH_STUB_FAIL_MSG="HTTP 403: API rate limit exceeded" run_script o/r
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"rate limited"* ]]
+}
+
+@test "exits 1 on another gh failure and shows its stderr" {
+  GH_STUB_FAIL_MSG="HTTP 502: bad gateway" run_script o/r
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"bad gateway"* ]]
+}
+
+@test "lists open issues oldest first and merges paginated pages" {
+  issues_fixture o/r "$(page "$(issue 9 2026-12-10T00:00:00Z)")" "$(page "$(issue 3 2026-12-01T00:00:00Z)")"
+  run_script o/r
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.issues[].number]' <<<"$output")" = '[3,9]' ]
+  [ "$(jq -r '.now' <<<"$output")" = "2026-12-14T12:00:00Z" ]
+}
+
+@test "first sweep reports every issue as new" {
+  issues_fixture o/r "$(page "$(issue 3 2026-12-01T00:00:00Z)" "$(issue 9 2026-12-10T00:00:00Z)")"
+  run_script o/r
+  [ "$(jq -c '.last_swept' <<<"$output")" = 'null' ]
+  [ "$(jq -c '.new' <<<"$output")" = '[3,9]' ]
+}
+
+@test "a later sweep reports only issues created after the last one" {
+  issues_fixture o/r "$(page "$(issue 3 2026-12-01T00:00:00Z)" "$(issue 9 2026-12-10T00:00:00Z)")"
+  run_script --mark-swept o/r 2026-12-05T00:00:00Z
+  [ "$status" -eq 0 ]
+  run_script o/r
+  [ "$(jq -r '.last_swept' <<<"$output")" = "2026-12-05T00:00:00Z" ]
+  [ "$(jq -c '.new' <<<"$output")" = '[9]' ]
+}
+
+@test "--mark-swept keeps other repos and needs no gh" {
+  run_script --mark-swept o/a 2026-12-05T00:00:00Z
+  run_script --mark-swept o/b 2026-12-06T00:00:00Z
+  [ "$status" -eq 0 ]
+  state="$XDG_STATE_HOME/jmeridth-skills/issue-dedupe.json"
+  [ "$(jq -c '[.["o/a"].last_swept, .["o/b"].last_swept]' "$state")" = '["2026-12-05T00:00:00Z","2026-12-06T00:00:00Z"]' ]
+  [ ! -s "$GH_STUB_DIR/calls.log" ]
+}
+
+@test "--mark-swept rejects a timestamp that is not UTC" {
+  run_script --mark-swept o/r 2026-12-05
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"UTC timestamp"* ]]
+}
+
+@test "--state overrides the memo path" {
+  run_script --state "$BATS_TEST_TMPDIR/memo.json" --mark-swept o/r 2026-12-05T00:00:00Z
+  [ "$(jq -r '.["o/r"].last_swept' "$BATS_TEST_TMPDIR/memo.json")" = "2026-12-05T00:00:00Z" ]
+}
+
+@test "a corrupt memo counts as no prior sweep" {
+  mkdir -p "$XDG_STATE_HOME/jmeridth-skills"
+  echo 'not json' >"$XDG_STATE_HOME/jmeridth-skills/issue-dedupe.json"
+  issues_fixture o/r "$(page "$(issue 3 2026-12-01T00:00:00Z)")"
+  run_script o/r
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.new' <<<"$output")" = '[3]' ]
+}
+
+@test "flags maintainer-authored issues" {
+  issues_fixture o/r "$(page "$(issue 1 2026-12-01T00:00:00Z eddie MEMBER)" "$(issue 2 2026-12-02T00:00:00Z carol CONTRIBUTOR)")"
+  run_script o/r
+  [ "$(jq -c '[.issues[].maintainer]' <<<"$output")" = '[true,false]' ]
+}
+
+@test "reports linked PRs and only other open PRs as mentioned" {
+  extra=$(jq -cn --argjson l "$(pr_ref o/r 20)" --argjson m "$(pr_ref o/r 21)" \
+    --argjson closed "$(pr_ref o/r 22 CLOSED)" '{
+      closedByPullRequestsReferences: {nodes: [$l]},
+      timelineItems: {nodes: [{source: $l}, {source: $m}, {source: $m}, {source: $closed}, {source: {}}]}
+    }')
+  issues_fixture o/r "$(page "$(issue 5 2026-12-01T00:00:00Z alice NONE "$extra")")"
+  run_script o/r
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.issues[0].linked_prs[] | [.repo, .number]]' <<<"$output")" = '[["o/r",20]]' ]
+  [ "$(jq -c '[.issues[0].mentioned_prs[] | [.repo, .number]]' <<<"$output")" = '[["o/r",21]]' ]
+}
+
+@test "reports assignees and claiming comments as claims" {
+  extra=$(jq -cn '{
+    assignees: {nodes: [{login: "dana"}]},
+    comments: {nodes: [
+      {author: {login: "erin"}, createdAt: "2026-12-03T00:00:00Z", body: "Hi, I would like to work on this!"},
+      {author: {login: "fay"}, createdAt: "2026-12-04T00:00:00Z", body: "Same bug here."},
+      {author: {login: "gus"}, createdAt: "2026-12-05T00:00:00Z", body: "Can I take this one?"}
+    ]}
+  }')
+  issues_fixture o/r "$(page "$(issue 5 2026-12-01T00:00:00Z alice NONE "$extra")")"
+  run_script o/r
+  [ "$(jq -c '[.issues[0].claims[] | [.login, .via, .at]]' <<<"$output")" = '[["dana","assignee",null],["erin","comment","2026-12-03T00:00:00Z"],["gus","comment","2026-12-05T00:00:00Z"]]' ]
+}
+
+@test "truncates long bodies and survives a deleted author" {
+  long=$(printf 'x%.0s' {1..2500})
+  extra=$(jq -cn --arg b "$long" '{body: $b, author: null}')
+  issues_fixture o/r "$(page "$(issue 5 2026-12-01T00:00:00Z alice NONE "$extra")")"
+  run_script o/r
+  [ "$status" -eq 0 ]
+  [ "$(jq '.issues[0].body | length' <<<"$output")" -eq 2000 ]
+  [ "$(jq -r '.issues[0].author' <<<"$output")" = "ghost" ]
+}
+
+@test "--also adds another repo's open issues for cross-repo checks" {
+  issues_fixture o/r "$(page "$(issue 5 2026-12-01T00:00:00Z)")"
+  issues_fixture o/sdk "$(page "$(issue 357 2026-11-11T00:00:00Z)")"
+  run_script --also o/sdk o/r
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.related[] | {repo, numbers: [.issues[].number]}]' <<<"$output")" = '[{"repo":"o/sdk","numbers":[357]}]' ]
+  [ "$(jq -c '.related[0].issues[0] | keys' <<<"$output")" = '["author","createdAt","number","title","url"]' ]
+}
+
+@test "--also rejects a malformed repo" {
+  run_script --also nope o/r
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"--also expects OWNER/REPO"* ]]
+}
