@@ -388,6 +388,62 @@ perms_all() {
     + ($f[0] | map({key, value: {permission, at}}) | from_entries)' <<<"$todo"
 }
 
+# fetch_base <item-json>: read the check results of a base branch. The item is
+# {repo, base}. Print {key, checks}; key is the lowercased repo, "@" and the
+# base, checks maps each name to a bucket like checks_of does. A check run wins
+# over a status context of the same name. A rate limit returns 3. Any other
+# failure gives an empty map.
+fetch_base() {
+  local repo base runs statuses rc=0
+  repo=$(jq -r .repo <<<"$1") || return 1
+  base=$(jq -r .base <<<"$1") || return 1
+  runs=$(run_gh api "repos/$repo/commits/$base/check-runs?per_page=100" 2>/dev/null) || rc=$?
+  if ((rc == EX_RATE_LIMIT)); then
+    echo "rate limited: base checks for $repo@$base" >&2
+    return "$EX_RATE_LIMIT"
+  fi
+  ((rc == 0)) || runs='{}'
+  rc=0
+  statuses=$(run_gh api "repos/$repo/commits/$base/status" 2>/dev/null) || rc=$?
+  if ((rc == EX_RATE_LIMIT)); then
+    echo "rate limited: base status for $repo@$base" >&2
+    return "$EX_RATE_LIMIT"
+  fi
+  ((rc == 0)) || statuses='{}'
+  # shellcheck disable=SC2016 # all $names are jq variables
+  jq -cn --arg repo "$repo" --arg base "$base" --argjson runs "$runs" --argjson st "$statuses" '
+    def run_bucket:
+      if .status != "completed" then "pending"
+      elif .conclusion == "success" then "pass"
+      elif .conclusion == "skipped" or .conclusion == "neutral" then "skipping"
+      elif (.conclusion | IN("failure", "timed_out", "action_required")) then "fail"
+      elif .conclusion == "cancelled" then "cancel"
+      else "pending" end;
+    def ctx_bucket:
+      if .state == "success" then "pass"
+      elif .state == "failure" or .state == "error" then "fail"
+      else "pending" end;
+    {key: (($repo | ascii_downcase) + "@" + $base),
+     checks: (([($st.statuses? // [])[] | {key: .context, value: ctx_bucket}] | from_entries)
+       + ([($runs.check_runs? // [])[] | {key: .name, value: run_bucket}] | from_entries))}' ||
+    return 1
+}
+
+# bases_all <details-json>: print the map {"<repo>@<base>": {name: bucket}}
+# for the base branches of my PRs that have a required check failing or
+# cancelled. Other PRs cost no calls. A rate limit returns 3.
+bases_all() {
+  local todo fetched
+  # shellcheck disable=SC2016 # jq program
+  todo=$(jq -c '
+    [.[] | select(.author == $login and .facts.bs == true and .facts.base_ref != null)
+      | select([.facts.checks.items[]? | select(.bucket == "fail" or .bucket == "cancel")] | length > 0)
+      | {repo, base: .facts.base_ref}]
+    | unique_by((.repo | ascii_downcase) + "@" + .base)' --arg login "$LOGIN" <<<"$1") || return 1
+  fetched=$(parallel_map fetch_base "$todo") || return $?
+  jq -c 'map({key, value: .checks}) | from_entries' <<<"$fetched"
+}
+
 # jq helper for classifying comment authors by push access (used with babysit):
 # a bot, or a login whose cached permission is admin, maintain or write.
 # shellcheck disable=SC2016,SC2034 # jq program; $names are jq variables
@@ -920,7 +976,7 @@ BABYSIT=0
 
 main() {
   local repo="" config="" dump_config=0 dump_queries=0 cfg queries found now prs syncs top
-  local window="3d" window_secs since closed memo applied max_auto=5 cache details perms
+  local window="3d" window_secs since closed memo applied max_auto=5 cache details perms bases
   local state="${XDG_STATE_HOME:-$HOME/.local/state}/jmeridth-skills/reassess-acted.json"
   local cache_path="${XDG_STATE_HOME:-$HOME/.local/state}/jmeridth-skills/reassess-cache.json"
   local -a record=()
@@ -1031,9 +1087,10 @@ main() {
   ((BABYSIT)) && { perms=$(perms_all "$details" "$perms" "$now") || exit $?; }
   save_cache "$cache_path" "$details" "$closed" "$perms"
   if ((BABYSIT)); then
+    bases=$(bases_all "$details") || exit $?
     # Task 4 fills prs with blocker classification.
-    jq -c --slurpfile closed <(printf '%s' "$closed") \
-      '{mode: "babysit", prs: [], closed: $closed[0], sync: [], truncated: .truncated, deferred: 0}' <<<"$found"
+    jq -c --slurpfile closed <(printf '%s' "$closed") --argjson bases "$bases" \
+      '{mode: "babysit", prs: [], closed: $closed[0], sync: [], truncated: .truncated, deferred: 0, bases: $bases}' <<<"$found"
     return 0
   fi
   prs=$(classify_all "$details" "$now")

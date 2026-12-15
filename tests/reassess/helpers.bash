@@ -73,3 +73,9 @@ bsview() {
   jq -c --argjson x "$2" '. + $x' "$f" >"$f.tmp"
   mv "$f.tmp" "$f"
 }
+# base_checks <repo-slug> <base> <check-runs-json> <statuses-json>: the stub's
+# answers for the base branch check-runs and status lookups.
+base_checks() {
+  printf '%s\n' "$3" >"$GH_STUB_DIR/api_repos_$1_commits_$2_check_runs_per_page_100.json"
+  printf '%s\n' "$4" >"$GH_STUB_DIR/api_repos_$1_commits_$2_status.json"
+}

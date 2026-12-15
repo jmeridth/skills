@@ -243,3 +243,64 @@ is_trusted() {
   [ "$(is_trusted 'x[bot]' o/r)" = true ]
   [ "$(is_trusted w O/R)" = true ]
 }
+
+# bs_pr <n> <checks-json> [base]: my PR with the given required checks.
+bs_pr() {
+  pr "$1" me
+  publish
+  view "$1" "[]" "[]" "[$(cm me 2026-10-20T00:00:00Z)]"
+  bsview "$1" "{\"baseRefName\": \"${3:-main}\"}"
+  checks "$1" "$2"
+}
+
+@test "base checks are read only when a PR has a failing required check" {
+  bs_pr 1 '[{"name":"build","bucket":"pass"},{"name":"lint","bucket":"pending"}]'
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -c .bases <<<"$output")" = "{}" ]
+  run ! grep -q 'commits/main' "$GH_STUB_DIR/calls.log"
+}
+
+@test "check runs and status contexts map to buckets" {
+  bs_pr 1 '[{"name":"build","bucket":"fail"}]'
+  base_checks o_r main '{"check_runs":[
+    {"name":"build","status":"completed","conclusion":"failure"},
+    {"name":"a","status":"completed","conclusion":"success"},
+    {"name":"b","status":"in_progress","conclusion":null},
+    {"name":"c","status":"completed","conclusion":"skipped"},
+    {"name":"d","status":"completed","conclusion":"cancelled"},
+    {"name":"e","status":"completed","conclusion":"timed_out"},
+    {"name":"dup","status":"completed","conclusion":"success"}]}' \
+    '{"statuses":[
+    {"context":"s1","state":"success"},
+    {"context":"s2","state":"failure"},
+    {"context":"s3","state":"error"},
+    {"context":"s4","state":"pending"},
+    {"context":"dup","state":"failure"}]}'
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.bases["o/r@main"]' <<<"$output")" = '{"s1":"pass","s2":"fail","s3":"fail","s4":"pending","dup":"pass","build":"fail","a":"pass","b":"pending","c":"skipping","d":"cancel","e":"fail"}' ]
+}
+
+@test "an empty base branch response gives an empty checks map without error" {
+  bs_pr 1 '[{"name":"build","bucket":"cancel"}]'
+  base_checks o_r main '[]' '[]'
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.bases["o/r@main"]' <<<"$output")" = "{}" ]
+}
+
+@test "a failed base lookup gives an empty checks map" {
+  bs_pr 1 '[{"name":"build","bucket":"fail"}]'
+  printf 'boom' >"$GH_STUB_DIR/api_repos_o_r_commits_main_status.fail"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.bases["o/r@main"]' <<<"$output")" = "{}" ]
+}
+
+@test "a rate-limited base lookup exits 3 with empty stdout" {
+  bs_pr 1 '[{"name":"build","bucket":"fail"}]'
+  GH_STUB_FAIL_MATCH="commits/main" run_bs --no-cache
+  [ "$status" -eq 3 ]
+  [ -z "$output" ]
+}
