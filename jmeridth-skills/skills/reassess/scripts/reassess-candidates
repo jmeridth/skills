@@ -532,12 +532,14 @@ detail_all() {
     ($cache[0].prs // {}) as $c
     | map(((.repo | ascii_downcase) + "#" + (.number | tostring)) as $k
         | (.author != $login) as $theirs
+        | (($theirs | not) and $bs == 1) as $wantbs
         | $c[$k] as $e
         | (try (($now | fromdateiso8601) - ($e.fetched_at | fromdateiso8601)) catch null) as $age
         | . + {theirs: $theirs, drafty: ($theirs and (.isDraft | not)),
-               bs: (($theirs | not) and $bs == 1),
+               bs: $wantbs,
                hit: (if $e != null and $e.updatedAt == .updatedAt and $e.isDraft == .isDraft
                         and ($e.facts | type) == "object"
+                        and (($wantbs | not) or $e.facts.bs == true)
                         and (($theirs | not) or ($age != null and $age >= 0 and $age < $ttl))
                      then $e else null end)})' <<<"$1") || return 1
   misses=$(jq -c '[.[] | select(.hit == null) | {repo, number, drafty, theirs, bs}]' <<<"$planned")

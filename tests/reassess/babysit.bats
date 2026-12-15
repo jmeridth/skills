@@ -39,6 +39,7 @@ run_bs() {
   run_bs
   [ "$status" -eq 0 ]
   grep -q 'mergeStateStatus' "$GH_STUB_DIR/calls.log"
+  # shellcheck disable=SC2016 # literal GraphQL variable
   grep -q 'pullRequestNumber: \$n0' "$GH_STUB_DIR/calls.log"
 }
 
@@ -47,7 +48,10 @@ run_bs() {
   publish
   view 1 "[$(c bob 2026-10-25T00:00:00Z)]" "[]" "[$(cm me 2026-10-20T00:00:00Z)]"
   run --separate-stderr "$SCRIPT" --state "$STATE" o/r
-  ! grep -q 'mergeStateStatus' "$GH_STUB_DIR/calls.log"
+  [ "$status" -eq 0 ]
+  grep -q 'reassessBatch' "$GH_STUB_DIR/calls.log"
+  grep -q 'databaseId' "$GH_STUB_DIR/calls.log"
+  run ! grep -q 'mergeStateStatus' "$GH_STUB_DIR/calls.log"
 }
 
 @test "babysit prints the empty babysit envelope for now" {
@@ -80,4 +84,19 @@ run_bs() {
   local cache="$BATS_TEST_TMPDIR/cache.json"
   run --separate-stderr "$SCRIPT" --state "$STATE" --cache "$cache" o/r
   [ "$(jq -c '.prs["o/r#1"].facts | [.bs, .mergeable, .head_repo]' "$cache")" = '[false,null,null]' ]
+}
+
+@test "babysit rereads a PR that a normal run cached without merge facts" {
+  pr 1 me
+  publish
+  view 1 "[]" "[]" "[$(cm me 2026-10-20T00:00:00Z)]"
+  local cache="$BATS_TEST_TMPDIR/cache.json"
+  run --separate-stderr "$SCRIPT" --state "$STATE" --cache "$cache" o/r
+  [ "$status" -eq 0 ]
+  run ! grep -q 'mergeStateStatus' "$GH_STUB_DIR/calls.log"
+  run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --cache "$cache" o/r
+  [ "$status" -eq 0 ]
+  [ "$(grep -c 'reassessBatch' "$GH_STUB_DIR/calls.log")" -eq 2 ]
+  grep -q 'mergeStateStatus' "$GH_STUB_DIR/calls.log"
+  [ "$(jq -r '.prs["o/r#1"].facts.bs' "$cache")" = "true" ]
 }
