@@ -304,3 +304,29 @@ bs_pr() {
   [ "$status" -eq 3 ]
   [ -z "$output" ]
 }
+
+@test "a non-JSON check-runs body gives an empty checks map" {
+  bs_pr 1 '[{"name":"build","bucket":"fail"}]'
+  echo 'not json at all' >"$GH_STUB_DIR/api_repos_o_r_commits_main_check_runs_per_page_100.json"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.bases["o/r@main"]' <<<"$output")" = "{}" ]
+}
+
+@test "a failing check-runs call gives an empty checks map" {
+  bs_pr 1 '[{"name":"build","bucket":"fail"}]'
+  printf 'boom' >"$GH_STUB_DIR/api_repos_o_r_commits_main_check_runs_per_page_100.fail"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.bases["o/r@main"]' <<<"$output")" = "{}" ]
+}
+
+@test "a very large check-runs response still maps" {
+  bs_pr 1 '[{"name":"build","bucket":"fail"}]'
+  jq -cn '{check_runs: [range(0; 1500) | {name: ("check-" + tostring + ("x" * 100)), status: "completed", conclusion: "success"}]}' \
+    >"$GH_STUB_DIR/api_repos_o_r_commits_main_check_runs_per_page_100.json"
+  [ "$(wc -c <"$GH_STUB_DIR/api_repos_o_r_commits_main_check_runs_per_page_100.json")" -gt 131072 ]
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq '.bases["o/r@main"] | length' <<<"$output")" -eq 1500 ]
+}

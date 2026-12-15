@@ -410,8 +410,13 @@ fetch_base() {
     return "$EX_RATE_LIMIT"
   fi
   ((rc == 0)) || statuses='{}'
+  # A body that is not a JSON object counts as empty.
+  jq -e 'type == "object"' <<<"$runs" >/dev/null 2>&1 || runs='{}'
+  jq -e 'type == "object"' <<<"$statuses" >/dev/null 2>&1 || statuses='{}'
   # shellcheck disable=SC2016 # all $names are jq variables
-  jq -cn --arg repo "$repo" --arg base "$base" --argjson runs "$runs" --argjson st "$statuses" '
+  jq -cn --arg repo "$repo" --arg base "$base" \
+    --slurpfile runs_f <(printf '%s' "$runs") --slurpfile st_f <(printf '%s' "$statuses") '
+    $runs_f[0] as $runs | $st_f[0] as $st |
     def run_bucket:
       if .status != "completed" then "pending"
       elif .conclusion == "success" then "pass"
