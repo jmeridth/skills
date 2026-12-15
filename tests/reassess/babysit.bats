@@ -54,14 +54,14 @@ run_bs() {
   run ! grep -q 'mergeStateStatus' "$GH_STUB_DIR/calls.log"
 }
 
-@test "babysit prints the empty babysit envelope for now" {
+@test "babysit prints the babysit envelope with a row per PR of mine" {
   pr 1 me
   publish
   view 1 "[]" "[]" "[$(cm me 2026-10-20T00:00:00Z)]"
   run_bs --no-cache
   [ "$status" -eq 0 ]
   [ "$(jq -r .mode <<<"$output")" = "babysit" ]
-  [ "$(jq -c .prs <<<"$output")" = "[]" ]
+  [ "$(jq -c '[.prs[] | {number, status}]' <<<"$output")" = '[{"number":1,"status":"ready"}]' ]
 }
 
 @test "babysit facts carry merge fields and comment ids for my PRs" {
@@ -329,4 +329,235 @@ bs_pr() {
   run_bs --no-cache
   [ "$status" -eq 0 ]
   [ "$(jq '.bases["o/r@main"] | length' <<<"$output")" -eq 1500 ]
+}
+
+# Blocker classification. my_pr <n> <comments> <reviews> <extras-json> [draft]:
+# my PR, my last commit on 10-20, with merge facts merged in from extras.
+my_pr() {
+  pr "$1" me "${5:-false}"
+  publish
+  view "$1" "$2" "$3" "[$(cm me 2026-10-20T00:00:00Z)]"
+  bsview "$1" "$4"
+}
+# ev <login> <ts> <id>: a comment node with a databaseId and url.
+ev() {
+  jq -cn --arg l "$1" --arg t "$2" --argjson id "$3" \
+    '{author: {login: $l}, createdAt: $t, databaseId: $id, url: ("https://x/" + ($id | tostring))}'
+}
+bs_status() { jq -r '.prs[0].status' <<<"$output"; }
+bs_names() { jq -c '[.prs[0].blockers[].name]' <<<"$output"; }
+OK='{"baseRefName":"main","reviewDecision":"APPROVED","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"}'
+
+@test "a clean approved PR is ready with no blockers" {
+  my_pr 1 "[]" "[]" "$OK"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(bs_status)" = ready ]
+  [ "$(bs_names)" = '[]' ]
+  [ "$(jq -r '.prs[0] | [.base_ref, .in_progress, .auto] | map(tostring) | join(",")' <<<"$output")" = "main,false,false" ]
+}
+
+@test "CONFLICTING is conflict and needs_work" {
+  my_pr 1 "[]" "[]" "$(jq -c '.mergeable = "CONFLICTING"' <<<"$OK")"
+  run_bs --no-cache
+  [ "$(bs_status)" = needs_work ]
+  [ "$(bs_names)" = '["conflict"]' ]
+  [ "$(jq -c '.prs[0].blockers[0]' <<<"$output")" = '{"name":"conflict","attempts":0,"capped":false}' ]
+}
+
+@test "BEHIND is behind and needs_work" {
+  my_pr 1 "[]" "[]" "$(jq -c '.mergeStateStatus = "BEHIND"' <<<"$OK")"
+  run_bs --no-cache
+  [ "$(bs_status)" = needs_work ]
+  [ "$(bs_names)" = '["behind"]' ]
+}
+
+@test "a failing check that passes on base is ci_failing" {
+  my_pr 1 "[]" "[]" "$OK"
+  checks 1 '[{"name":"build","bucket":"fail"},{"name":"lint","bucket":"pass"}]'
+  base_checks o_r main '{"check_runs":[{"name":"build","status":"completed","conclusion":"success"}]}' '{}'
+  run_bs --no-cache
+  [ "$(bs_status)" = needs_work ]
+  [ "$(bs_names)" = '["ci_failing"]' ]
+  [ "$(jq -c '.prs[0].failing_checks' <<<"$output")" = '["build"]' ]
+}
+
+@test "a failing check that fails on base is ci_failing_on_main and blocked" {
+  my_pr 1 "[]" "[]" "$OK"
+  checks 1 '[{"name":"build","bucket":"fail"}]'
+  base_checks o_r main '{"check_runs":[{"name":"build","status":"completed","conclusion":"failure"}]}' '{}'
+  run_bs --no-cache
+  [ "$(bs_status)" = blocked ]
+  [ "$(bs_names)" = '["ci_failing_on_main"]' ]
+  [ "$(jq -c '.prs[0].failing_checks' <<<"$output")" = '[]' ]
+}
+
+@test "a failing check missing on base is ci_failing" {
+  my_pr 1 "[]" "[]" "$OK"
+  checks 1 '[{"name":"dco","bucket":"cancel"}]'
+  base_checks o_r main '{"check_runs":[]}' '{}'
+  run_bs --no-cache
+  [ "$(bs_status)" = needs_work ]
+  [ "$(bs_names)" = '["ci_failing"]' ]
+  [ "$(jq -c '.prs[0].failing_checks' <<<"$output")" = '["dco"]' ]
+}
+
+@test "a failing check pending on base is ci_pending and waiting_on_ci" {
+  my_pr 1 "[]" "[]" "$OK"
+  checks 1 '[{"name":"build","bucket":"fail"}]'
+  base_checks o_r main '{"check_runs":[{"name":"build","status":"in_progress","conclusion":null}]}' '{}'
+  run_bs --no-cache
+  [ "$(bs_status)" = waiting_on_ci ]
+  [ "$(bs_names)" = '["ci_pending"]' ]
+}
+
+@test "a pending check on the PR is ci_pending" {
+  my_pr 1 "[]" "[]" "$OK"
+  checks 1 '[{"name":"build","bucket":"pending"}]'
+  run_bs --no-cache
+  [ "$(bs_status)" = waiting_on_ci ]
+  [ "$(bs_names)" = '["ci_pending"]' ]
+}
+
+@test "a trusted comment newer than my push is comments" {
+  my_pr 1 "[$(ev bob 2026-10-25T00:00:00Z 5)]" "[]" "$OK"
+  perm bob write
+  run_bs --no-cache
+  [ "$(bs_status)" = needs_work ]
+  [ "$(bs_names)" = '["comments"]' ]
+  [ "$(jq -c '.prs[0].trusted' <<<"$output")" = '["bob"]' ]
+}
+
+@test "a trusted comment older than my push is not comments" {
+  my_pr 1 "[$(ev bob 2026-10-15T00:00:00Z 5)]" "[]" "$OK"
+  perm bob write
+  run_bs --no-cache
+  [ "$(bs_status)" = ready ]
+  [ "$(bs_names)" = '[]' ]
+}
+
+@test "a trusted unresolved thread older than my push is still comments" {
+  my_pr 1 "[]" "[]" "$OK"
+  threads 1 "[$(th false carol 2026-10-15T00:00:00Z)]"
+  perm carol maintain
+  run_bs --no-cache
+  [ "$(bs_status)" = needs_work ]
+  [ "$(bs_names)" = '["comments"]' ]
+}
+
+@test "a read-only commenter is untrusted_comments and blocked, listed with id and url" {
+  my_pr 1 "[$(ev dave 2026-10-25T00:00:00Z 42)]" "[]" "$OK"
+  perm dave read
+  run_bs --no-cache
+  [ "$(bs_status)" = blocked ]
+  [ "$(bs_names)" = '["untrusted_comments"]' ]
+  [ "$(jq -c '.prs[0].untrusted' <<<"$output")" = '[{"id":42,"who":"dave","url":"https://x/42"}]' ]
+  [ "$(jq -c '.prs[0].trusted' <<<"$output")" = '[]' ]
+}
+
+@test "a pinged untrusted comment no longer blocks" {
+  my_pr 1 "[$(ev dave 2026-10-25T00:00:00Z 42)]" "[]" "$OK"
+  perm dave read
+  mkdir -p "$(dirname "$STATE")"
+  echo '{"O/R#1/babysit":{"pinged":["42"],"at":"2026-10-30T00:00:00Z"}}' >"$STATE"
+  run_bs --no-cache
+  [ "$(bs_status)" = ready ]
+  [ "$(bs_names)" = '[]' ]
+  [ "$(jq -c '.prs[0].untrusted' <<<"$output")" = '[]' ]
+}
+
+@test "a bot inline comment is trusted" {
+  my_pr 1 "[]" "[]" "$OK"
+  threads 1 "[$(th false 'coderabbitai[bot]' 2026-10-25T00:00:00Z)]"
+  run_bs --no-cache
+  [ "$(bs_status)" = needs_work ]
+  [ "$(bs_names)" = '["comments"]' ]
+  [ "$(jq -c '.prs[0].trusted' <<<"$output")" = '["coderabbitai[bot]"]' ]
+}
+
+@test "REVIEW_REQUIRED alone is waiting_on_review" {
+  my_pr 1 "[]" "[]" "$(jq -c '.reviewDecision = "REVIEW_REQUIRED"' <<<"$OK")"
+  run_bs --no-cache
+  [ "$(bs_status)" = waiting_on_review ]
+  [ "$(bs_names)" = '["awaiting_review"]' ]
+}
+
+@test "CHANGES_REQUESTED with open trusted threads is comments, not awaiting_review" {
+  my_pr 1 "[]" "[$(rv carol 2026-10-15T00:00:00Z CHANGES_REQUESTED fix)]" \
+    "$(jq -c '.reviewDecision = "CHANGES_REQUESTED"' <<<"$OK")"
+  threads 1 "[$(th false carol 2026-10-15T00:00:00Z)]"
+  perm carol write
+  run_bs --no-cache
+  [ "$(bs_status)" = needs_work ]
+  [ "$(bs_names)" = '["comments"]' ]
+}
+
+@test "CHANGES_REQUESTED with every thread resolved is waiting_on_review" {
+  my_pr 1 "[]" "[$(rv carol 2026-10-15T00:00:00Z CHANGES_REQUESTED fix)]" \
+    "$(jq -c '.reviewDecision = "CHANGES_REQUESTED"' <<<"$OK")"
+  threads 1 "[$(th true carol 2026-10-15T00:00:00Z)]"
+  perm carol write
+  run_bs --no-cache
+  [ "$(bs_status)" = waiting_on_review ]
+  [ "$(bs_names)" = '["awaiting_review"]' ]
+}
+
+@test "a null reviewDecision counts as approved" {
+  my_pr 1 "[]" "[]" "$(jq -c '.reviewDecision = null' <<<"$OK")"
+  run_bs --no-cache
+  [ "$(bs_status)" = ready ]
+  [ "$(bs_names)" = '[]' ]
+}
+
+@test "a draft with no feedback and green CI is left out" {
+  my_pr 1 "[]" "[]" "$OK" true
+  checks 1 '[{"name":"build","bucket":"pass"}]'
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -c .prs <<<"$output")" = '[]' ]
+}
+
+@test "a draft with a failing check is kept" {
+  my_pr 1 "[]" "[]" "$OK" true
+  checks 1 '[{"name":"build","bucket":"fail"}]'
+  run_bs --no-cache
+  [ "$(jq '.prs | length' <<<"$output")" -eq 1 ]
+  [ "$(jq -r '.prs[0].isDraft' <<<"$output")" = true ]
+  [ "$(bs_names)" = '["ci_failing"]' ]
+}
+
+@test "needs_work outranks blocked when both kinds are present" {
+  my_pr 1 "[$(ev dave 2026-10-25T00:00:00Z 42)]" "[]" "$(jq -c '.mergeable = "CONFLICTING"' <<<"$OK")"
+  perm dave read
+  run_bs --no-cache
+  [ "$(bs_status)" = needs_work ]
+  [ "$(bs_names)" = '["conflict","untrusted_comments"]' ]
+}
+
+@test "babysit emits no rows for other people's PRs" {
+  pr 2 bob
+  my_pr 1 "[]" "[]" "$OK"
+  view 2 "[]" "[]" "[$(cm bob 2026-10-20T00:00:00Z)]"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.prs[] | .number]' <<<"$output")" = '[1]' ]
+}
+
+@test "babysit rows sort newest updatedAt first" {
+  pr 2 me false 2026-10-29T00:00:00Z
+  my_pr 1 "[]" "[]" "$OK"
+  view 2 "[]" "[]" "[$(cm me 2026-10-20T00:00:00Z)]"
+  bsview 2 "$OK"
+  run_bs --no-cache
+  [ "$(jq -c '[.prs[] | .number]' <<<"$output")" = '[1,2]' ]
+}
+
+@test "bs_status honors capped blockers" {
+  run_status() {
+    jq -nr --argjson b "$1" "$(sed -n "/^BS_STATUS_JQ='/,/^'\$/p" "$SCRIPT" | sed "1s/^BS_STATUS_JQ='//;\$d")"' {blockers: $b} | bs_status'
+  }
+  [ "$(run_status '[{"name":"ci_failing","attempts":3,"capped":true}]')" = blocked ]
+  [ "$(run_status '[{"name":"ci_failing","attempts":3,"capped":true},{"name":"conflict","attempts":0,"capped":false}]')" = needs_work ]
+  [ "$(run_status '[{"name":"ci_pending","attempts":0,"capped":false},{"name":"awaiting_review","attempts":0,"capped":false}]')" = waiting_on_ci ]
+  [ "$(run_status '[]')" = ready ]
 }

@@ -804,6 +804,97 @@ classify_all() {
     | sort_by(.updatedAt) | reverse | sort_by(rank)' <<<"$1"
 }
 
+# Summarize a babysit row's blockers, each {name, attempts, capped}, as its
+# status. A capped blocker needs me whatever its name.
+# shellcheck disable=SC2016 # jq program
+BS_STATUS_JQ='
+def bs_status:
+  [.blockers[]? | select(.capped | not) | .name] as $live
+  | if any($live[]; IN("conflict", "behind", "comments", "ci_failing")) then "needs_work"
+    elif any(.blockers[]?; .capped) or any($live[]; IN("ci_failing_on_main", "untrusted_comments"))
+    then "blocked"
+    elif any($live[]; . == "ci_pending") then "waiting_on_ci"
+    elif any($live[]; . == "awaiting_review") then "waiting_on_review"
+    else "ready" end;
+'
+
+# Turn one of my PRs (with babysit facts) into its babysit row. Needs
+# CLASSIFY_JQ, TRUSTED_JQ and BS_STATUS_JQ before it.
+# shellcheck disable=SC2016 # jq program; $names are jq variables
+BABYSIT_JQ='
+def babysit($perms; $bases; $memo):
+  . as $pr
+  | $pr.facts as $f
+  | (classify | .raw.my_last_activity // "") as $my_at
+  | [
+      ($f.comments[]? | {who: (.author.login // "ghost"), at: .createdAt, id: .databaseId, url,
+                         kind: "comment", trivial: false, resolved: false}),
+      ($f.reviews[]? | select(.state != "PENDING")
+        | {who: (.author.login // "ghost"), at: .submittedAt, id: .databaseId, url, kind: "review",
+           trivial: (.state == "COMMENTED" and ((.body // "") == "")), resolved: false}),
+      ($f.threads[]? | .isResolved as $res | .comments.nodes[]?
+        | {who: (.author.login // "ghost"), at: .createdAt, id: .databaseId, url,
+           kind: "inline", trivial: false, resolved: ($res // false)})
+    ]
+  | map(select(.who != $login) | . + {trusted: trusted($perms; $pr.repo)}) as $all
+  # Feedback, as bucket A counts it: not trivial, not in a resolved thread, and
+  # from a bot only inline. Live means newer than my last activity, or in an
+  # unresolved thread.
+  | [$all[] | select((.trivial | not) and (.resolved | not)
+                     and ((.who | isbot | not) or .kind == "inline"))
+     | . + {live: (.kind == "inline" or (.at != null and .at > $my_at))}] as $ev
+  | (($pr.repo | ascii_downcase) + "#" + ($pr.number | tostring) + "/babysit") as $mk
+  | (($memo[$mk] | objects | .pinged) // [] | if type == "array" then map(tostring) else [] end) as $pinged
+  | any($ev[]; .trusted and .live) as $comments
+  | ([$ev[] | select((.trusted | not) and .live and ((.id | tostring) | IN($pinged[]) | not))]
+     | unique_by(.id) | map({id, who, url})) as $untrusted
+  | [$f.checks.items[]?] as $items
+  | ($bases[($pr.repo | ascii_downcase) + "@" + ($f.base_ref // "")] // {}) as $base
+  | [$items[] | select(.bucket == "fail" or .bucket == "cancel")
+     | {name, on_base: ($base[.name] // null)}] as $failed
+  | ([$failed[] | select(.on_base != "fail" and .on_base != "pending") | .name] | unique) as $ci_failing
+  | any($failed[]; .on_base == "fail") as $on_main
+  | (any($failed[]; .on_base == "pending") or any($items[]; .bucket == "pending")) as $pending
+  | (($f.review_decision | IN("REVIEW_REQUIRED", "CHANGES_REQUESTED")) and ($comments | not)) as $awaiting
+  | [
+      (if $f.mergeable == "CONFLICTING" then "conflict" else empty end),
+      (if $f.merge_state == "BEHIND" then "behind" else empty end),
+      (if $comments then "comments" else empty end),
+      (if ($untrusted | length) > 0 then "untrusted_comments" else empty end),
+      (if ($ci_failing | length) > 0 then "ci_failing" else empty end),
+      (if $on_main then "ci_failing_on_main" else empty end),
+      (if $pending then "ci_pending" else empty end),
+      (if $awaiting then "awaiting_review" else empty end)
+    ] as $names
+  | {
+      repo: $pr.repo, number: $pr.number, title: $pr.title, isDraft: $pr.isDraft,
+      updatedAt: $pr.updatedAt, head_sha: ($f.head_sha // null), head_ref: $f.head_ref,
+      head_repo: $f.head_repo, base_ref: $f.base_ref, status: null,
+      blockers: [$names[] | {name: ., attempts: 0, capped: false}],
+      failing_checks: $ci_failing, untrusted: $untrusted,
+      trusted: ([$all[] | select(.trusted) | .who] | unique),
+      in_progress: false, auto: false, reasons: []
+    }
+  | .status = bs_status;
+'
+
+# babysit_all <details-json> <now> <perms-json> <bases-json> <memo-json>:
+# print a babysit row for each of my PRs, newest updatedAt first. A draft is
+# kept only with feedback or a failing required check.
+babysit_all() {
+  # shellcheck disable=SC2016 # all $names are jq variables
+  jq -c --arg login "$LOGIN" --arg now "$2" --arg risk_re "$CI_RISK_RE" \
+    --slurpfile perms <(printf '%s' "$3") --slurpfile bases <(printf '%s' "$4") \
+    --slurpfile memo <(printf '%s' "$5") \
+    "$CLASSIFY_JQ$TRUSTED_JQ$BS_STATUS_JQ$BABYSIT_JQ"'
+    ($memo[0] | with_entries(.key |= ascii_downcase)) as $m
+    | [.[] | select(.author == $login and .facts.bs == true)
+       | babysit($perms[0]; $bases[0]; $m)
+       | select((.isDraft | not) or any(.blockers[];
+           .name | IN("comments", "untrusted_comments", "ci_failing", "ci_failing_on_main")))]
+    | sort_by(.updatedAt) | reverse' <<<"$1"
+}
+
 AUTO_ACTIONS='["review", "comments"]'
 RECORD_ACTIONS='["review", "comments", "ci"]'
 # Paths that run as CI or build code, or change what CI trusts. A PR touching
@@ -1093,9 +1184,12 @@ main() {
   save_cache "$cache_path" "$details" "$closed" "$perms"
   if ((BABYSIT)); then
     bases=$(bases_all "$details") || exit $?
-    # Task 4 fills prs with blocker classification.
-    jq -c --slurpfile closed <(printf '%s' "$closed") --argjson bases "$bases" \
-      '{mode: "babysit", prs: [], closed: $closed[0], sync: [], truncated: .truncated, deferred: 0, bases: $bases}' <<<"$found"
+    prs=$(babysit_all "$details" "$now" "$perms" "$bases" "$memo") || exit $?
+    # shellcheck disable=SC2016 # $closed, $bases, $prs are jq variables
+    jq -c --slurpfile closed <(printf '%s' "$closed") --slurpfile bases <(printf '%s' "$bases") \
+      --slurpfile prs <(printf '%s' "$prs") \
+      '{mode: "babysit", prs: $prs[0], closed: $closed[0], sync: [], truncated: .truncated,
+        deferred: 0, bases: $bases[0]}' <<<"$found"
     return 0
   fi
   prs=$(classify_all "$details" "$now")
