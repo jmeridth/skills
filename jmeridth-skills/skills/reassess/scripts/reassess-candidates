@@ -390,12 +390,13 @@ perms_all() {
 
 # jq helper for classifying comment authors by push access (used with babysit):
 # a bot, or a login whose cached permission is admin, maintain or write.
-# shellcheck disable=SC2016,SC2034 # jq program; $names are jq variables; Task 4 uses it
+# shellcheck disable=SC2016,SC2034 # jq program; $names are jq variables
 TRUSTED_JQ='
 def trusted($perms; $repo):
-  (.who | endswith("[bot]"))
-  or (["admin", "maintain", "write"]
-      | index($perms[($repo | ascii_downcase) + "/" + .who].permission // "none") != null);
+  .who as $w
+  | (($w | endswith("[bot]"))
+     or (["admin", "maintain", "write"]
+         | index($perms[($repo | ascii_downcase) + "/" + $w].permission // "none") != null));
 '
 
 # fetch_closed <closed-row-json>: print the state, closedAt and merger of one

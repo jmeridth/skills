@@ -223,3 +223,23 @@ perm_lines() { grep -c "collaborators/$1/permission" "$GH_STUB_DIR/calls.log" ||
   [ "$status" -eq 0 ]
   [ "$(jq -c '.perms' "$cache")" = "{}" ]
 }
+
+# trusted_jq: the script's TRUSTED_JQ def, pulled out of the source.
+trusted_jq() { sed -n "/^TRUSTED_JQ='/,/^'\$/p" "$SCRIPT" | sed "1s/^TRUSTED_JQ='//;\$d"; }
+# is_trusted <who> <repo>: print true or false for the perms in $PERMS.
+is_trusted() {
+  jq -nr --argjson p "$PERMS" --arg who "$1" --arg repo "$2" \
+    "$(trusted_jq) {who: \$who} | trusted(\$p; \$repo)"
+}
+
+@test "trusted helper accepts push permissions and bots only" {
+  PERMS='{"o/r/w":{"permission":"write"},"o/r/m":{"permission":"maintain"},"o/r/a":{"permission":"admin"},"o/r/rd":{"permission":"read"},"o/r/n":{"permission":"none"}}'
+  [ "$(is_trusted w o/r)" = true ]
+  [ "$(is_trusted m o/r)" = true ]
+  [ "$(is_trusted a o/r)" = true ]
+  [ "$(is_trusted rd o/r)" = false ]
+  [ "$(is_trusted n o/r)" = false ]
+  [ "$(is_trusted missing o/r)" = false ]
+  [ "$(is_trusted 'x[bot]' o/r)" = true ]
+  [ "$(is_trusted w O/R)" = true ]
+}
