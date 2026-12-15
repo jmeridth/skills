@@ -252,6 +252,8 @@ PARALLEL=4
 # bump updatedAt. My own PRs use neither, so theirs is the only TTL.
 CHECKS_TTL=1800
 CACHE_VERSION=1
+# A cached push permission is looked up again after PERM_TTL seconds.
+PERM_TTL=86400
 
 # reap_jobs: wait for every pid in the caller's pids array, fold their exit
 # codes into the caller's rc (a rate limit wins over other failures), and
@@ -306,36 +308,95 @@ load_cache() {
   if [[ -n "$path" && -f "$path" ]] &&
     jq -ce --argjson v "$CACHE_VERSION" --arg login "$LOGIN" '
       select(type == "object" and .version == $v and .login == $login
-             and (.prs | type) == "object" and (.closed | type) == "object")' \
+             and (.prs | type) == "object" and (.closed | type) == "object")
+      | .perms = (if (.perms | type) == "object" then .perms else {} end)' \
       "$path" 2>/dev/null; then
     return 0
   fi
   jq -cn --argjson v "$CACHE_VERSION" --arg login "$LOGIN" \
-    '{version: $v, login: $login, prs: {}, closed: {}}'
+    '{version: $v, login: $login, prs: {}, closed: {}, perms: {}}'
 }
 
-# save_cache <path> <details-json> <closed-json>: write the cache for the PRs
-# seen this run, so PRs that left the searches drop out. A failed write only
-# warns.
+# save_cache <path> <details-json> <closed-json> [perms-json]: write the cache
+# for the PRs seen this run, so PRs that left the searches drop out. Perms is
+# the push permission map (default empty). A failed write only warns.
 save_cache() {
-  local path="$1" tmp
+  local path="$1" tmp perms="${4:-}"
+  [[ -n "$perms" ]] || perms='{}'
   [[ -n "$path" ]] || return 0
   if ! mkdir -p "$(dirname "$path")" 2>/dev/null || ! tmp=$(mktemp "$path.XXXXXX" 2>/dev/null); then
     echo "warning: could not write cache: $path" >&2
     return 0
   fi
   # shellcheck disable=SC2016 # $v, $login, $closed are jq variables
-  if jq -c --argjson v "$CACHE_VERSION" --arg login "$LOGIN" --slurpfile closed <(printf '%s' "$3") '
+  if jq -c --argjson v "$CACHE_VERSION" --arg login "$LOGIN" --slurpfile closed <(printf '%s' "$3") \
+    --slurpfile perms <(printf '%s' "$perms") '
       def key: (.repo | ascii_downcase) + "#" + (.number | tostring);
       {version: $v, login: $login,
        prs: (map({key: key, value: {updatedAt, isDraft, fetched_at, facts}}) | from_entries),
-       closed: ($closed[0] | map({key: key, value: {state, closedAt, mergedBy}}) | from_entries)}' \
+       closed: ($closed[0] | map({key: key, value: {state, closedAt, mergedBy}}) | from_entries),
+       perms: $perms[0]}' \
     <<<"$2" >"$tmp" && mv "$tmp" "$path"; then
     return 0
   fi
   rm -f "$tmp"
   echo "warning: could not write cache: $path" >&2
 }
+
+# fetch_perm <item-json>: look up one commenter's permission on a repo. The
+# item is {repo, login}. Print {key, permission, at}; key is the lowercased
+# repo and the login. A rate limit returns 3. Any other failure (a deleted
+# account, no access to the collaborator list) records "none".
+fetch_perm() {
+  local repo login out rc=0
+  repo=$(jq -r .repo <<<"$1") || return 1
+  login=$(jq -r .login <<<"$1") || return 1
+  out=$(run_gh api "repos/$repo/collaborators/$login/permission" --jq .permission 2>/dev/null) || rc=$?
+  if ((rc == EX_RATE_LIMIT)); then
+    echo "rate limited: permission lookup for $login on $repo" >&2
+    return "$EX_RATE_LIMIT"
+  fi
+  ((rc == 0)) || out=none
+  jq -cn --arg repo "$repo" --arg login "$login" --arg p "$out" \
+    --arg at "${PERM_NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" \
+    '{key: (($repo | ascii_downcase) + "/" + $login),
+      permission: (if $p == "" then "none" else $p end), at: $at}'
+}
+
+# perms_all <details-json> <cached-perms-json> <now-utc>: print the merged map
+# {key: {permission, at}} for everyone but me and bots who commented, reviewed
+# or replied in a thread on my PRs. Entries younger than PERM_TTL are reused;
+# older ones are looked up again. Entries nobody needs any more drop out.
+perms_all() {
+  local todo fetched
+  # shellcheck disable=SC2016 # all $names are jq variables
+  todo=$(jq -c --slurpfile c <(printf '%s' "$2") --arg now "$3" --arg login "$LOGIN" \
+    --argjson ttl "$PERM_TTL" '
+    [.[] | select(.author == $login) | . as $pr
+      | [($pr.facts.comments[]?, $pr.facts.reviews[]?, $pr.facts.threads[]?.comments.nodes[]?)
+         | (.author.login // "ghost")]
+      | unique[] | select(endswith("[bot]") | not) | select(. != $login)
+      | {repo: $pr.repo, login: .}]
+    | unique_by((.repo | ascii_downcase) + "/" + .login)
+    | map(((.repo | ascii_downcase) + "/" + .login) as $k
+        | (try (($now | fromdateiso8601) - ($c[0][$k].at | fromdateiso8601)) catch null) as $age
+        | . + {key: $k, fresh: ($age != null and $age >= 0 and $age < $ttl)})' <<<"$1") || return 1
+  fetched=$(PERM_NOW="$3" parallel_map fetch_perm "$(jq -c '[.[] | select(.fresh | not) | {repo, login}]' <<<"$todo")") || return $?
+  # shellcheck disable=SC2016 # $c, $f are jq variables
+  jq -c --slurpfile c <(printf '%s' "$2") --slurpfile f <(printf '%s' "$fetched") '
+    ([.[] | select(.fresh) | .key] | map({key: ., value: $c[0][.]}) | from_entries)
+    + ($f[0] | map({key, value: {permission, at}}) | from_entries)' <<<"$todo"
+}
+
+# jq helper for classifying comment authors by push access (used with babysit):
+# a bot, or a login whose cached permission is admin, maintain or write.
+# shellcheck disable=SC2016,SC2034 # jq program; $names are jq variables; Task 4 uses it
+TRUSTED_JQ='
+def trusted($perms; $repo):
+  (.who | endswith("[bot]"))
+  or (["admin", "maintain", "write"]
+      | index($perms[($repo | ascii_downcase) + "/" + .who].permission // "none") != null);
+'
 
 # fetch_closed <closed-row-json>: print the state, closedAt and merger of one
 # closed search hit.
@@ -858,7 +919,7 @@ BABYSIT=0
 
 main() {
   local repo="" config="" dump_config=0 dump_queries=0 cfg queries found now prs syncs top
-  local window="3d" window_secs since closed memo applied max_auto=5 cache details
+  local window="3d" window_secs since closed memo applied max_auto=5 cache details perms
   local state="${XDG_STATE_HOME:-$HOME/.local/state}/jmeridth-skills/reassess-acted.json"
   local cache_path="${XDG_STATE_HOME:-$HOME/.local/state}/jmeridth-skills/reassess-cache.json"
   local -a record=()
@@ -965,7 +1026,9 @@ main() {
   found=$(discover "$cfg" "$queries")
   closed=$(closed_details "$(jq -c .closed <<<"$found")" "$(jq -c .closed <<<"$cache")")
   details=$(detail_all "$(jq -c .prs <<<"$found")" "$cache" "$now")
-  save_cache "$cache_path" "$details" "$closed"
+  perms=$(jq -c .perms <<<"$cache")
+  ((BABYSIT)) && { perms=$(perms_all "$details" "$perms" "$now") || exit $?; }
+  save_cache "$cache_path" "$details" "$closed" "$perms"
   if ((BABYSIT)); then
     # Task 4 fills prs with blocker classification.
     jq -c --slurpfile closed <(printf '%s' "$closed") \

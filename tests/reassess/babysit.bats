@@ -100,3 +100,126 @@ run_bs() {
   grep -q 'mergeStateStatus' "$GH_STUB_DIR/calls.log"
   [ "$(jq -r '.prs["o/r#1"].facts.bs' "$cache")" = "true" ]
 }
+
+# perm <login> <value>: the stub's answer for the permission lookup. The stub
+# does not apply --jq, so the fixture holds the value gh would print.
+perm() {
+  printf '%s\n' "$2" >"$GH_STUB_DIR/api_repos_o_r_collaborators_$1_permission.json"
+}
+# perm_fail <login> [message]: make the permission lookup fail.
+perm_fail() {
+  printf '%s' "${2:-}" >"$GH_STUB_DIR/api_repos_o_r_collaborators_$1_permission___permission.fail"
+}
+cmt() { jq -cn --arg l "$1" --arg t "$2" '{author: {login: $l}, createdAt: $t, databaseId: 1, url: "u"}'; }
+perm_lines() { grep -c "collaborators/$1/permission" "$GH_STUB_DIR/calls.log" || true; }
+
+@test "permissions are looked up once per author and cached for a day" {
+  pr 1 me
+  pr 2 me
+  publish
+  view 1 "[$(cmt bob 2026-10-25T00:00:00Z),$(cmt bob 2026-10-26T00:00:00Z)]" "[]" "[$(cm me 2026-10-20T00:00:00Z)]"
+  view 2 "[$(cmt bob 2026-10-25T00:00:00Z)]" "[]" "[$(cm me 2026-10-20T00:00:00Z)]"
+  perm bob write
+  local cache="$BATS_TEST_TMPDIR/cache.json"
+  run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --cache "$cache" o/r
+  [ "$status" -eq 0 ]
+  [ "$(perm_lines bob)" -eq 1 ]
+  [ "$(jq -r '.perms["o/r/bob"].permission' "$cache")" = "write" ]
+  REASSESS_NOW="2026-10-31T23:00:00Z" run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --cache "$cache" o/r
+  [ "$status" -eq 0 ]
+  [ "$(perm_lines bob)" -eq 1 ]
+  REASSESS_NOW="2026-11-01T01:00:00Z" run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --cache "$cache" o/r
+  [ "$status" -eq 0 ]
+  [ "$(perm_lines bob)" -eq 2 ]
+}
+
+@test "reviews and thread replies count as authors to look up" {
+  pr 1 me
+  publish
+  view 1 "[]" "[$(rv carol 2026-10-25T00:00:00Z CHANGES_REQUESTED nit)]" "[$(cm me 2026-10-20T00:00:00Z)]"
+  threads 1 "[$(th false dave 2026-10-25T00:00:00Z)]"
+  perm carol write
+  perm dave read
+  local cache="$BATS_TEST_TMPDIR/cache.json"
+  run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --cache "$cache" o/r
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.perms["o/r/carol"].permission' "$cache")" = "write" ]
+  [ "$(jq -r '.perms["o/r/dave"].permission' "$cache")" = "read" ]
+}
+
+@test "bots and my own login are never looked up" {
+  pr 1 me
+  publish
+  view 1 "[$(cmt 'dependabot[bot]' 2026-10-25T00:00:00Z),$(cmt me 2026-10-25T00:00:00Z)]" "[]" "[$(cm me 2026-10-20T00:00:00Z)]"
+  run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --no-cache o/r
+  [ "$status" -eq 0 ]
+  run ! grep -q 'collaborators/me/permission' "$GH_STUB_DIR/calls.log"
+  run ! grep -q 'collaborators/dependabot' "$GH_STUB_DIR/calls.log"
+}
+
+@test "a failed lookup records none" {
+  pr 1 me
+  publish
+  view 1 "[$(cmt bob 2026-10-25T00:00:00Z)]" "[]" "[$(cm me 2026-10-20T00:00:00Z)]"
+  perm_fail bob
+  local cache="$BATS_TEST_TMPDIR/cache.json"
+  run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --cache "$cache" o/r
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.perms["o/r/bob"].permission' "$cache")" = "none" ]
+}
+
+@test "a ghost author is looked up and treated as none without failing the run" {
+  pr 1 me
+  publish
+  view 1 "[$(jq -cn '{author: null, createdAt: "2026-10-25T00:00:00Z", databaseId: 1, url: "u"}')]" "[]" "[$(cm me 2026-10-20T00:00:00Z)]"
+  perm_fail ghost
+  local cache="$BATS_TEST_TMPDIR/cache.json"
+  run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --cache "$cache" o/r
+  [ "$status" -eq 0 ]
+  grep -q 'collaborators/ghost/permission' "$GH_STUB_DIR/calls.log"
+  [ "$(jq -r '.perms["o/r/ghost"].permission' "$cache")" = "none" ]
+}
+
+@test "a rate-limited permission lookup exits 3 with empty stdout" {
+  pr 1 me
+  publish
+  view 1 "[$(cmt bob 2026-10-25T00:00:00Z)]" "[]" "[$(cm me 2026-10-20T00:00:00Z)]"
+  perm_fail bob "HTTP 403: API rate limit exceeded"
+  run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --no-cache o/r
+  [ "$status" -eq 3 ]
+  [ -z "$output" ]
+}
+
+@test "normal mode never looks up permissions" {
+  pr 1 me
+  publish
+  view 1 "[$(cmt bob 2026-10-25T00:00:00Z)]" "[]" "[$(cm me 2026-10-20T00:00:00Z)]"
+  run --separate-stderr "$SCRIPT" --state "$STATE" --no-cache o/r
+  [ "$status" -eq 0 ]
+  run ! grep -q 'collaborators' "$GH_STUB_DIR/calls.log"
+}
+
+@test "a normal run keeps the cached permissions" {
+  pr 1 me
+  publish
+  view 1 "[$(cmt bob 2026-10-25T00:00:00Z)]" "[]" "[$(cm me 2026-10-20T00:00:00Z)]"
+  perm bob write
+  local cache="$BATS_TEST_TMPDIR/cache.json"
+  run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --cache "$cache" o/r
+  run --separate-stderr "$SCRIPT" --state "$STATE" --cache "$cache" o/r
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.perms["o/r/bob"].permission' "$cache")" = "write" ]
+}
+
+@test "a cache without perms loads as empty perms" {
+  pr 1 me
+  publish
+  view 1 "[]" "[]" "[$(cm me 2026-10-20T00:00:00Z)]"
+  local cache="$BATS_TEST_TMPDIR/cache.json"
+  run --separate-stderr "$SCRIPT" --state "$STATE" --cache "$cache" o/r
+  jq -c 'del(.perms)' "$cache" >"$cache.tmp"
+  mv "$cache.tmp" "$cache"
+  run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --cache "$cache" o/r
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.perms' "$cache")" = "{}" ]
+}
