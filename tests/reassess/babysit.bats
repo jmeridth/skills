@@ -587,3 +587,153 @@ OK='{"baseRefName":"main","reviewDecision":"APPROVED","mergeable":"MERGEABLE","m
   [ "$(bs_names)" = '[]' ]
   [ "$(jq -c '.prs[0].untrusted' <<<"$output")" = '[]' ]
 }
+
+# Memo bookkeeping. rec <key> <action> [sha]: record one action in $STATE.
+rec() { "$SCRIPT" --state "$STATE" --record "$1" "$2" "${3:-sha1}"; }
+bs_entry() { jq -c --arg k "${1:-o/r#1/babysit}" '.[$k]' "$STATE"; }
+CONFLICT="$(jq -c '.mergeable = "CONFLICTING"' <<<"$OK")"
+
+@test "babysit records increment attempts per blocker across heads" {
+  rec 'O/R#1' babysit:conflict sha1
+  rec 'o/r#1' babysit:conflict sha2
+  rec 'o/r#1' babysit:ci_failing sha2
+  [ "$(bs_entry | jq -c .attempts)" = '{"conflict":2,"ci_failing":1}' ]
+  [ "$(bs_entry | jq -r .in_progress_at)" = "2026-10-31T00:00:00Z" ]
+  [ "$(bs_entry | jq -r .at)" = "2026-10-31T00:00:00Z" ]
+  [ "$(jq -r 'keys | join(",")' "$STATE")" = "o/r#1/babysit" ]
+  my_pr 1 "[]" "[]" "$CONFLICT"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.prs[0].blockers[0]' <<<"$output")" = '{"name":"conflict","attempts":2,"capped":false}' ]
+  [ "$(bs_status)" = needs_work ]
+}
+
+@test "three attempts cap the blocker and the row turns blocked" {
+  rec 'o/r#1' babysit:conflict
+  rec 'o/r#1' babysit:conflict
+  rec 'o/r#1' babysit:conflict
+  my_pr 1 "[]" "[]" "$CONFLICT"
+  REASSESS_NOW="2026-10-31T01:00:00Z" run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.prs[0].blockers[0]' <<<"$output")" = '{"name":"conflict","attempts":3,"capped":true}' ]
+  [ "$(bs_status)" = blocked ]
+  [ "$(jq -r '.prs[0].auto' <<<"$output")" = false ]
+}
+
+@test "a blocker absent on a scan resets its count and the memo is rewritten" {
+  mkdir -p "$(dirname "$STATE")"
+  echo '{"o/r#1/babysit":{"attempts":{"conflict":2,"behind":1},"in_progress_at":null,"rerun_head":null,"pinged":["9"],"at":"2026-10-30T00:00:00Z"},"o/r#5":{"action":"review","head_sha":"x","at":"2026-10-30T00:00:00Z"}}' >"$STATE"
+  my_pr 1 "[]" "[]" "$CONFLICT"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.prs[0].blockers[0].attempts' <<<"$output")" = 2 ]
+  [ "$(bs_entry | jq -c .attempts)" = '{"conflict":2}' ]
+  [ "$(bs_entry | jq -c .pinged)" = '["9"]' ]
+  [ "$(jq -r '."o/r#5".action' "$STATE")" = review ]
+  bsview 1 "$OK"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(bs_entry | jq -c .attempts)" = '{}' ]
+}
+
+@test "an unchanged scan does not rewrite the memo" {
+  mkdir -p "$(dirname "$STATE")"
+  printf '{ "o/r#1/babysit" : {"attempts":{"conflict":2},"at":"2026-10-30T00:00:00Z"} }\n' >"$STATE"
+  before=$(cksum <"$STATE")
+  my_pr 1 "[]" "[]" "$CONFLICT"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.prs[0].blockers[0].attempts' <<<"$output")" = 2 ]
+  [ "$(cksum <"$STATE")" = "$before" ]
+}
+
+@test "normal mode never writes the memo" {
+  mkdir -p "$(dirname "$STATE")"
+  printf '{ "o/r#1/babysit" : {"attempts":{"conflict":2},"at":"2026-10-30T00:00:00Z"} }\n' >"$STATE"
+  before=$(cksum <"$STATE")
+  my_pr 1 "[$(ev bob 2026-10-25T00:00:00Z 5)]" "[]" "$OK"
+  run --separate-stderr "$SCRIPT" --state "$STATE" --no-cache o/r
+  [ "$status" -eq 0 ]
+  [ "$(cksum <"$STATE")" = "$before" ]
+}
+
+@test "an attempt under 30 minutes old is in_progress and not auto" {
+  REASSESS_NOW="2026-10-30T23:45:00Z" rec 'o/r#1' babysit:conflict
+  my_pr 1 "[]" "[]" "$CONFLICT"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.prs[0] | [.in_progress, .auto] | map(tostring) | join(",")' <<<"$output")" = "true,false" ]
+  [ "$(jq -r .deferred <<<"$output")" = 0 ]
+}
+
+@test "an attempt 31 minutes old is no longer in_progress" {
+  REASSESS_NOW="2026-10-30T23:29:00Z" rec 'o/r#1' babysit:conflict
+  my_pr 1 "[]" "[]" "$CONFLICT"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.prs[0] | [.in_progress, .auto] | map(tostring) | join(",")' <<<"$output")" = "false,true" ]
+}
+
+@test "babysit-done clears in_progress" {
+  rec 'o/r#1' babysit:conflict
+  rec 'o/r#1' babysit-done
+  [ "$(bs_entry | jq -c '[.in_progress_at, .attempts.conflict]')" = '[null,1]' ]
+  my_pr 1 "[]" "[]" "$CONFLICT"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.prs[0] | [.in_progress, .auto] | map(tostring) | join(",")' <<<"$output")" = "false,true" ]
+}
+
+@test "rerun at the current head sets rerun_done; a new head clears it" {
+  rec 'o/r#1' rerun sha1
+  [ "$(bs_entry | jq -r .rerun_head)" = sha1 ]
+  my_pr 1 "[]" "[]" "$OK"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.prs[0].rerun_done' <<<"$output")" = true ]
+  bsview 1 '{"headRefOid":"sha2"}'
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.prs[0].head_sha' <<<"$output")" = sha2 ]
+  [ "$(jq -r '.prs[0].rerun_done' <<<"$output")" = false ]
+}
+
+@test "pinged tokens are kept unique and capped at 200" {
+  rec 'o/r#1' pinged:42
+  rec 'o/r#1' pinged:42
+  rec 'o/r#1' pinged:checkout-abc123
+  [ "$(bs_entry | jq -c .pinged)" = '["42","checkout-abc123"]' ]
+  jq -cn '{"o/r#1/babysit": {pinged: [range(200) | "t\(.)"], at: "2026-10-30T00:00:00Z"}}' >"$STATE"
+  rec 'o/r#1' pinged:new
+  [ "$(bs_entry | jq -r '.pinged | [length, first, last] | map(tostring) | join(",")')" = "200,t1,new" ]
+}
+
+@test "--record rejects an unknown babysit blocker or a bad token" {
+  for a in babysit:awaiting_review babysit:bogus babysit: 'pinged:a b' pinged: 'pinged:a/b' rerun:x babysit-done:x; do
+    run --separate-stderr "$SCRIPT" --state "$STATE" --record 'o/r#1' "$a" sha1
+    [ "$status" -eq 1 ]
+  done
+  [ ! -f "$STATE" ]
+}
+
+@test "babysit max-auto defaults to 3 and honors the flag" {
+  for n in 1 2 3 4; do my_pr "$n" "[]" "[]" "$CONFLICT"; done
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq '[.prs[] | select(.auto)] | length' <<<"$output")" -eq 3 ]
+  [ "$(jq .deferred <<<"$output")" -eq 1 ]
+  run_bs --no-cache --max-auto 1
+  [ "$status" -eq 0 ]
+  [ "$(jq '[.prs[] | select(.auto)] | length' <<<"$output")" -eq 1 ]
+  [ "$(jq .deferred <<<"$output")" -eq 3 ]
+}
+
+@test "existing review, comments, and ci records behave as before" {
+  rec 'o/r#1' review abc
+  rec 'o/r#1' ci abc
+  rec 'o/r#1' babysit:comments abc
+  rec 'o/r#1' comments def
+  [ "$(jq -c '."o/r#1"' "$STATE")" = '{"action":"comments","head_sha":"def","at":"2026-10-31T00:00:00Z"}' ]
+  [ "$(jq -c '."o/r#1/ci"' "$STATE")" = '{"action":"ci","head_sha":"abc","at":"2026-10-31T00:00:00Z"}' ]
+  [ "$(bs_entry | jq -c .attempts)" = '{"comments":1}' ]
+}

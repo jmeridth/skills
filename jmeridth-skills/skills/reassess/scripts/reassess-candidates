@@ -34,7 +34,7 @@ A row whose action was recorded at its current head SHA is marked acted and
 never auto-runs again until the head moves.
 
 --max-auto caps how many rows get auto: true in one run, in sort order.
-Default 5. Rows past the cap are counted in "deferred".
+Default 5, or 3 with --babysit. Rows past the cap are counted in "deferred".
 
 --cache is a snapshot of what GitHub returned for each PR, so a PR whose
 updatedAt has not moved is not read again. Someone else's PR is still read
@@ -46,7 +46,11 @@ Deleting it is always safe. --no-cache neither reads nor writes it.
 --record writes ACTION (review, comments, or ci) at HEAD_SHA for one PR to
 the memo and prunes entries older than 30 days. It needs no gh auth. A ci
 entry marks the PR's diff as scanned for CI safety at that head; it is kept
-apart from the review or comments entry.
+apart from the review or comments entry. Babysit actions update the PR's
+babysit entry instead: babysit:BLOCKER (conflict, behind, comments,
+ci_failing) counts an attempt and marks it in progress, babysit-done clears
+in progress, rerun notes CI re-run at HEAD_SHA, and pinged:TOKEN remembers a
+ping (letters, digits, - and _), keeping the newest 200.
 
 Exit codes: 1 generic, 2 config error, 3 rate limit, 4 gh not authenticated.
 USAGE
@@ -893,7 +897,51 @@ babysit_all() {
        | babysit($perms[0]; $bases[0]; $m)
        | select((.isDraft | not) or any(.blockers[];
            .name | IN("comments", "untrusted_comments", "ci_failing", "ci_failing_on_main")))]
-    | sort_by(.updatedAt) | reverse' <<<"$1"
+    | sort_by(.updatedAt) | reverse' <<<"$1" || return 1
+}
+
+# A blocker attempted this many times needs me. An attempt recorded less than
+# BS_IN_PROGRESS seconds ago is still running.
+BS_ATTEMPT_CAP=3
+BS_IN_PROGRESS=1800
+
+# babysit_memo <rows-json> <memo-json> <now> <max-auto>: fill each blocker's
+# attempts and capped from the PR's babysit memo entry, recompute status, and
+# set in_progress, rerun_done and auto. auto goes to the first max-auto rows
+# that need work and are not in progress; the rest of those count in
+# deferred. A blocker absent from a row has its count dropped from the memo.
+# Prints {rows, memo, changed, deferred}; changed says the memo needs writing.
+babysit_memo() {
+  # shellcheck disable=SC2016 # all $names are jq variables
+  jq -c --slurpfile rows <(printf '%s' "$1") --arg now "$3" --argjson max "$4" \
+    --argjson cap "$BS_ATTEMPT_CAP" --argjson busy "$BS_IN_PROGRESS" "$BS_STATUS_JQ"'
+    . as $memo
+    | ($memo | with_entries(.key |= ascii_downcase)) as $m
+    | ($now | fromdateiso8601) as $t
+    | reduce $rows[0][] as $r ({rows: [], memo: $memo, changed: false};
+        (($r.repo | ascii_downcase) + "#" + ($r.number | tostring) + "/babysit") as $k
+        | ($m[$k] | if type == "object" then . else null end) as $e
+        | (($e.attempts | objects) // {}) as $a
+        | [$r.blockers[]?.name] as $names
+        | ($a | with_entries(select((.key | IN($names[])) and ((.value | numbers) // 0) > 0))) as $kept
+        | ((try ($t - ($e.in_progress_at | fromdateiso8601)) catch null) as $age
+           | $age != null and $age >= 0 and $age < $busy) as $busy_now
+        | .rows += [$r
+            | .blockers |= map((($a[.name] | numbers) // 0) as $n | .attempts = $n | .capped = ($n >= $cap))
+            | .status = bs_status
+            | .in_progress = $busy_now
+            | .rerun_done = (($e.rerun_head // null) as $h | $h != null and $h == $r.head_sha)]
+        | if $e != null and $kept != $a then
+            .memo |= (with_entries(select((.key | ascii_downcase) != $k))
+                      | .[$k] = ($e + {attempts: $kept, at: $now}))
+            | .changed = true
+          else . end)
+    | reduce range(0; .rows | length) as $i (. + {n: 0, deferred: 0};
+        .rows[$i] as $p
+        | ($p.status == "needs_work" and ($p.in_progress | not)) as $eligible
+        | if $eligible and .n < $max then .rows[$i].auto = true | .n += 1
+          else .rows[$i].auto = false | (if $eligible then .deferred += 1 else . end) end)
+    | {rows, memo, changed, deferred}' <<<"$2" || return 1
 }
 
 AUTO_ACTIONS='["review", "comments"]'
@@ -937,16 +985,39 @@ apply_memo() {
     | {prs, deferred}' <<<"$1"
 }
 
+# save_memo <state> <memo-json> <now>: drop entries older than 30 days and
+# write the memo atomically, through a temp file and mv.
+save_memo() {
+  local state="$1" tmp
+  mkdir -p "$(dirname "$state")" || return "$EX_GENERIC"
+  tmp=$(mktemp "$state.XXXXXX") || return "$EX_GENERIC"
+  # shellcheck disable=SC2016 # $now is a jq variable
+  jq --arg now "$3" '
+    with_entries(select((($now | fromdateiso8601) - (.value.at | fromdateiso8601)) < 2592000))' \
+    <<<"$2" >"$tmp" || {
+      rm -f "$tmp"
+      return "$EX_GENERIC"
+    }
+  mv "$tmp" "$state"
+}
+
+# Babysit --record actions. Each updates the PR's one babysit entry, at
+# "<repo lowercased>#<n>/babysit", and keeps the rest of it.
+BS_RECORD_RE='^(babysit:(conflict|behind|comments|ci_failing)|babysit-done|rerun|pinged:[A-Za-z0-9_-]+)$'
+BS_PINGED_KEEP=200
+
 # record_action <state> <owner/repo#n> <action> <head-sha> <now>: store one
 # action in the memo and drop entries older than 30 days.
 record_action() {
-  local state="$1" key="$2" action="$3" sha="$4" now="$5" memo tmp
+  local state="$1" key="$2" action="$3" sha="$4" now="$5" memo
   if [[ ! "$key" =~ ^[^/#[:space:]]+/[^/#[:space:]]+#[0-9]+$ ]]; then
     echo "--record expects OWNER/REPO#N, got: $key" >&2
     return "$EX_GENERIC"
   fi
-  if ! jq -e --arg a "$action" 'index($a) != null' >/dev/null <<<"$RECORD_ACTIONS"; then
-    echo "--record action must be review, comments, or ci, got: $action" >&2
+  if ! jq -e --arg a "$action" 'index($a) != null' >/dev/null <<<"$RECORD_ACTIONS" &&
+    [[ ! "$action" =~ $BS_RECORD_RE ]]; then
+    echo "--record action must be review, comments, ci, babysit:<conflict|behind|comments|ci_failing>," \
+      "babysit-done, rerun, or pinged:<token>, got: $action" >&2
     return "$EX_GENERIC"
   fi
   if [[ ! "$sha" =~ ^[0-9A-Za-z]+$ ]]; then
@@ -954,17 +1025,35 @@ record_action() {
     return "$EX_GENERIC"
   fi
   memo=$(load_memo "$state") || return $?
-  [[ "$action" == "ci" ]] && key="$key/ci"
-  mkdir -p "$(dirname "$state")"
-  tmp=$(mktemp "$state.XXXXXX")
-  # shellcheck disable=SC2016 # $k, $a, $h, $now are jq variables
-  jq --arg k "$key" --arg a "$action" --arg h "$sha" --arg now "$now" '
-    with_entries(select((($now | fromdateiso8601) - (.value.at | fromdateiso8601)) < 2592000))
-    | .[$k] = {action: $a, head_sha: $h, at: $now}' <<<"$memo" >"$tmp" || {
-    rm -f "$tmp"
-    return "$EX_GENERIC"
-  }
-  mv "$tmp" "$state"
+  if [[ "$action" =~ $BS_RECORD_RE ]]; then
+    key="$(tr '[:upper:]' '[:lower:]' <<<"$key")/babysit"
+    # shellcheck disable=SC2016 # all $names are jq variables
+    memo=$(jq -c --arg k "$key" --arg a "$action" --arg h "$sha" --arg now "$now" \
+      --argjson keep "$BS_PINGED_KEEP" '
+      ([to_entries[] | select((.key | ascii_downcase) == $k) | .value | objects] | last // {}) as $o
+      | {attempts: (($o.attempts | objects) // {}),
+         in_progress_at: ($o.in_progress_at // null),
+         rerun_head: ($o.rerun_head // null),
+         pinged: (($o.pinged | arrays) // [] | map(tostring))} as $e
+      | ($e
+         | if ($a | startswith("babysit:")) then ($a | ltrimstr("babysit:")) as $b
+             | .attempts[$b] = (((.attempts[$b] | numbers) // 0) + 1) | .in_progress_at = $now
+           elif $a == "babysit-done" then .in_progress_at = null
+           elif $a == "rerun" then .rerun_head = $h
+           else ($a | ltrimstr("pinged:")) as $tok
+             | .pinged = (if (.pinged | index([$tok])) != null then .pinged
+                          else (.pinged + [$tok])[-$keep:] end)
+           end
+         | .at = $now) as $new
+      | with_entries(select((.key | ascii_downcase) != $k)) | .[$k] = $new' <<<"$memo") ||
+      return "$EX_GENERIC"
+  else
+    [[ "$action" == "ci" ]] && key="$key/ci"
+    # shellcheck disable=SC2016 # $k, $a, $h, $now are jq variables
+    memo=$(jq -c --arg k "$key" --arg a "$action" --arg h "$sha" --arg now "$now" '
+      .[$k] = {action: $a, head_sha: $h, at: $now}' <<<"$memo") || return "$EX_GENERIC"
+  fi
+  save_memo "$state" "$memo" "$now"
 }
 
 # remote_for <path> <owner/name>: print a remote whose URL points at the repo.
@@ -1073,7 +1162,7 @@ BABYSIT=0
 
 main() {
   local repo="" config="" dump_config=0 dump_queries=0 cfg queries found now prs syncs top
-  local window="3d" window_secs since closed memo applied max_auto=5 cache details perms bases
+  local window="3d" window_secs since closed memo applied max_auto="" cache details perms bases bm
   local state="${XDG_STATE_HOME:-$HOME/.local/state}/jmeridth-skills/reassess-acted.json"
   local cache_path="${XDG_STATE_HOME:-$HOME/.local/state}/jmeridth-skills/reassess-cache.json"
   local -a record=()
@@ -1136,6 +1225,7 @@ main() {
     return "$EX_GENERIC"
   fi
 
+  [[ -n "$max_auto" ]] || max_auto=$((BABYSIT ? 3 : 5))
   if [[ ! "$max_auto" =~ ^[0-9]+$ ]]; then
     echo "--max-auto expects a whole number, got: $max_auto" >&2
     return "$EX_GENERIC"
@@ -1186,11 +1276,20 @@ main() {
   if ((BABYSIT)); then
     bases=$(bases_all "$details") || exit $?
     prs=$(babysit_all "$details" "$now" "$perms" "$bases" "$memo") || exit $?
+    # Read the memo again: a babysit subagent may have recorded an attempt
+    # while this scan ran, and the write below must not drop it.
+    memo=$(load_memo "$state") || exit $?
+    bm=$(babysit_memo "$prs" "$memo" "$now" "$((10#$max_auto))") || exit $?
+    prs=$(jq -c .rows <<<"$bm")
+    if [[ "$(jq -r .changed <<<"$bm")" == true ]]; then
+      save_memo "$state" "$(jq -c .memo <<<"$bm")" "$now" ||
+        echo "warning: could not write memo: $state" >&2
+    fi
     # shellcheck disable=SC2016 # $closed, $bases, $prs are jq variables
     jq -c --slurpfile closed <(printf '%s' "$closed") --slurpfile bases <(printf '%s' "$bases") \
-      --slurpfile prs <(printf '%s' "$prs") \
+      --slurpfile prs <(printf '%s' "$prs") --argjson deferred "$(jq .deferred <<<"$bm")" \
       '{mode: "babysit", prs: $prs[0], closed: $closed[0], sync: [], truncated: .truncated,
-        deferred: 0, bases: $bases[0]}' <<<"$found"
+        deferred: $deferred, bases: $bases[0]}' <<<"$found"
     return 0
   fi
   prs=$(classify_all "$details" "$now")
