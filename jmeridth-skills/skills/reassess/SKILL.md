@@ -274,22 +274,18 @@ Print one table: `#`, PR link, title, draft, status, blockers, action. Add a `Re
 
 Start every `auto: true` row in one message, each as its own background subagent. Hand each one its row JSON, `$SCRIPT`, `$WT`, and these steps. Run every git command with `git -C "$path"`.
 
-1. **Record an attempt first**, once per targeted blocker (each uncapped `conflict`, `behind`, `comments`, `ci_failing`), so an overlapping loop tick does not start the PR again:
-
-   ```bash
-   "$SCRIPT" --record owner/repo#N babysit:ci_failing <head_sha>
-   ```
-
-2. **Prepare the worktree.** With `clone_path` null, log the PR as skipped (no clone) and go to step 7.
+1. **Prepare the worktree.** With `clone_path` null, log the PR as skipped (no clone) and stop.
 
    ```bash
    "$WT" prepare <clone_path> <remote> <head_remote> owner/repo N <head_ref>
    ```
 
-   - `ready`: work in `path`, push to `push_remote` and `push_ref`
-   - `busy`: the operator is active on the branch at `checkout`. Ping once per head with the checkout path and the blockers you wanted to fix, record it with `"$SCRIPT" --record owner/repo#N pinged:checkout-<head_sha> <head_sha>`, then go to step 7
-   - `dirty_leftover`: ping once per head with `path` and `reason`, record `pinged:leftover-<head_sha>`, then go to step 7. Never delete it. If the PR author force-pushed, say the worktree is safe to remove by hand once checked
-   - `skipped`: log `reason` and go to step 7
+   - `ready`: go to step 2. Work in `path`, push to `push_remote` and `push_ref`
+   - `busy`: the operator is active on the branch at `checkout`. Ping once per head with the checkout path and the blockers you wanted to fix, record it with `"$SCRIPT" --record owner/repo#N pinged:checkout-<head_sha> <head_sha>`, then stop
+   - `dirty_leftover`: ping once per head with `path` and `reason`, record `pinged:leftover-<head_sha>`, then stop. Never delete it. One cause is a failed comments or CI fix that an earlier run left uncommitted: say the worktree holds only babysit's own attempt and is safe to inspect and remove by hand. If the PR author force-pushed, say it is safe to remove by hand once checked
+   - `skipped`: log `reason` and stop
+
+   On `busy`, `skipped`, or `dirty_leftover`, record no attempt and no `babysit-done`: nothing started.
 
    "Once per head" means the token is not yet in the PR's memo entry. Read it, never write it by hand:
 
@@ -300,16 +296,22 @@ Start every `auto: true` row in one message, each as its own background subagent
 
    The key is the repo and number lowercased, as the script writes it.
 
+2. **Record an attempt** once `prepare` returns `ready`, once per targeted blocker (each uncapped `conflict`, `behind`, `comments`, `ci_failing`), so an overlapping loop tick does not start the PR again:
+
+   ```bash
+   "$SCRIPT" --record owner/repo#N babysit:ci_failing <head_sha>
+   ```
+
 3. **`conflict` or `behind`: merge the base branch in.** The worktree is detached, so fetch the base explicitly. Use `remote` for the base; it equals `head_remote` unless the PR comes from a fork:
 
    ```bash
    git -C "$path" fetch <remote> <base_ref>
-   git -C "$path" merge --no-edit --signoff <remote>/<base_ref>
+   git -C "$path" merge --no-commit --no-edit <remote>/<base_ref>
    ```
 
-   - Resolve a mechanical conflict (both sides added imports, a regenerated lockfile), run the repo's tests and lint, then `git -C "$path" commit --no-edit --signoff`
-   - A conflict that needs judgment (both sides changed the same logic): run `git -C "$path" merge --abort`, ping with the files, and stop this PR without pushing (go to step 7)
-   - If tests or lint fail after the merge and the fix is not mechanical, stop without pushing and ping. The next run reports the worktree as `dirty_leftover`, and nothing is lost
+   - Resolve a mechanical conflict (both sides added imports, a regenerated lockfile), then run the repo's tests and lint
+   - On a pass, commit the merge: `git -C "$path" commit --signoff --no-edit`
+   - On a conflict that needs judgment (both sides changed the same logic) or a test or lint failure, run `git -C "$path" merge --abort`, push nothing from this step, and report it blocked with the reason and the files. Go on to the next steps
 
 4. **`comments`: run `pr-comments` in unattended mode**, passing the row's `trusted` list:
 
@@ -317,7 +319,7 @@ Start every `auto: true` row in one message, each as its own background subagent
    pr-comments unattended owner/repo#N worktree=<path> trusted=<login,login,...>
    ```
 
-   It commits but never pushes, replies, or resolves. Parse its JSON block. On `blocked`, ping with `reason`; its earlier commits and the merge still go out. List `out_of_scope` items in the report so the operator can file issues.
+   It commits but never pushes, replies, or resolves. Parse its JSON block. On `blocked`, ping with `reason` and the worktree `path`, and say any uncommitted change there is only babysit's own attempt, safe to inspect and remove by hand; its earlier commits and the merge still go out. List `out_of_scope` items in the report so the operator can file issues.
 
 5. **`ci_failing`: read the failed logs** for the runs at the head:
 
@@ -335,7 +337,7 @@ Start every `auto: true` row in one message, each as its own background subagent
      ```
 
    - `rerun_done` is true: do not re-run again. Report it as blocked
-   - A fix that does not pass tests and lint stays uncommitted and is reported as blocked. The steps before it still go out
+   - A fix that does not pass tests and lint stays uncommitted and is reported as blocked. The steps before it still go out. The ping names the worktree `path` and says it holds only babysit's own attempt, safe to inspect and remove by hand
 
 6. **Push once, then post replies.** Push only when `HEAD` moved past `head_sha`:
 
@@ -356,7 +358,7 @@ Start every `auto: true` row in one message, each as its own background subagent
 
    - `kind: issue`: post a PR comment that quotes the original message (`> text`), as `pr-comments` requires: `gh pr comment N --repo owner/repo --body-file -`
 
-7. **Finish**, whatever happened above, so the next tick may retry up to the cap:
+7. **Finish** whenever step 2 recorded an attempt, whatever happened after it, so the next tick may retry up to the cap:
 
    ```bash
    "$SCRIPT" --record owner/repo#N babysit-done <head_sha>
