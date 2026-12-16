@@ -780,3 +780,135 @@ CONFLICT="$(jq -c '.mergeable = "CONFLICTING"' <<<"$OK")"
   [ "$status" -eq 0 ]
   [ "$(bs_entry | jq -c .attempts)" = '{}' ]
 }
+
+# batches: how many batched PR queries the stub has answered so far.
+batches() { grep -c 'query reassessBatch' "$GH_STUB_DIR/calls.log" || true; }
+
+@test "babysit never reuses a cached PR with a pending check" {
+  my_pr 1 "[]" "[]" "$OK"
+  checks 1 '[{"name":"build","bucket":"pending"}]'
+  local cache="$BATS_TEST_TMPDIR/cache.json"
+  run_bs --cache "$cache"
+  [ "$status" -eq 0 ]
+  [ "$(batches)" -eq 1 ]
+  run_bs --cache "$cache"
+  [ "$status" -eq 0 ]
+  [ "$(batches)" -eq 2 ]
+}
+
+@test "babysit never reuses a cached PR with mergeable UNKNOWN" {
+  my_pr 1 "[]" "[]" "$(jq -c '.mergeable = "UNKNOWN"' <<<"$OK")"
+  checks 1 '[{"name":"build","bucket":"pass"}]'
+  local cache="$BATS_TEST_TMPDIR/cache.json"
+  run_bs --cache "$cache"
+  [ "$status" -eq 0 ]
+  [ "$(batches)" -eq 1 ]
+  run_bs --cache "$cache"
+  [ "$status" -eq 0 ]
+  [ "$(batches)" -eq 2 ]
+}
+
+@test "babysit reuses my PR inside 5 minutes and reads it again after" {
+  my_pr 1 "[]" "[]" "$OK"
+  checks 1 '[{"name":"build","bucket":"pass"}]'
+  local cache="$BATS_TEST_TMPDIR/cache.json"
+  run_bs --cache "$cache"
+  [ "$(batches)" -eq 1 ]
+  REASSESS_NOW="2026-10-31T00:04:59Z" run_bs --cache "$cache"
+  [ "$status" -eq 0 ]
+  [ "$(batches)" -eq 1 ]
+  [ "$(jq -r '.prs[0].status' <<<"$output")" = ready ]
+  REASSESS_NOW="2026-10-31T00:05:00Z" run_bs --cache "$cache"
+  [ "$status" -eq 0 ]
+  [ "$(batches)" -eq 2 ]
+}
+
+@test "normal mode still reuses a babysit entry older than 5 minutes" {
+  my_pr 1 "[]" "[]" "$OK"
+  checks 1 '[{"name":"build","bucket":"pass"}]'
+  local cache="$BATS_TEST_TMPDIR/cache.json"
+  run_bs --cache "$cache"
+  [ "$(batches)" -eq 1 ]
+  REASSESS_NOW="2026-10-31T01:00:00Z" run --separate-stderr "$SCRIPT" --state "$STATE" --cache "$cache" o/r
+  [ "$status" -eq 0 ]
+  [ "$(batches)" -eq 1 ]
+}
+
+@test "babysit does not reuse an entry fetched in normal mode" {
+  my_pr 1 "[]" "[]" "$OK"
+  local cache="$BATS_TEST_TMPDIR/cache.json"
+  run --separate-stderr "$SCRIPT" --state "$STATE" --cache "$cache" o/r
+  [ "$(batches)" -eq 1 ]
+  REASSESS_NOW="2026-10-31T00:01:00Z" run_bs --cache "$cache"
+  [ "$status" -eq 0 ]
+  [ "$(batches)" -eq 2 ]
+}
+
+# fork_setup: a real clone of o/r in a default clone path, plus a config.
+fork_setup() {
+  export HOME="$BATS_TEST_TMPDIR/home"
+  mkdir -p "$HOME"
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+  export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
+  ORIGIN="$BATS_TEST_TMPDIR/remotes/o/r.git"
+  CLONE="$BATS_TEST_TMPDIR/code/r"
+  local seed="$BATS_TEST_TMPDIR/seed"
+  git init -q --bare -b main "$ORIGIN"
+  git init -q -b main "$seed"
+  git -C "$seed" remote add origin "$ORIGIN"
+  echo one >"$seed/f"
+  git -C "$seed" add f
+  git -C "$seed" commit -q -m one
+  git -C "$seed" push -q origin main
+  mkdir -p "$BATS_TEST_TMPDIR/code"
+  git clone -q "$ORIGIN" "$CLONE"
+  write_config "
+default_clone_path: $BATS_TEST_TMPDIR/code
+monitor:
+  - repo: o/r
+"
+}
+
+@test "babysit rows carry clone_path, remote, and head_remote" {
+  fork_setup
+  my_pr 1 "[]" "[]" "$(jq -c '.headRepository = {nameWithOwner: "O/R"}' <<<"$OK")"
+  run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --no-cache --config "$CONFIG"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.prs[0] | [.clone_path, .remote, .head_remote]' <<<"$output")" = "[\"$CLONE\",\"origin\",\"origin\"]" ]
+}
+
+@test "a fork head with its own remote gets that remote as head_remote" {
+  fork_setup
+  git init -q --bare -b main "$BATS_TEST_TMPDIR/remotes/alice/r.git"
+  git -C "$CLONE" remote add alice "$BATS_TEST_TMPDIR/remotes/alice/r.git"
+  my_pr 1 "[]" "[]" "$(jq -c '.headRepository = {nameWithOwner: "alice/r"}' <<<"$OK")"
+  run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --no-cache --config "$CONFIG"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.prs[0] | [.remote, .head_remote]' <<<"$output")" = '["origin","alice"]' ]
+}
+
+@test "a fork head with no matching remote has a null head_remote" {
+  fork_setup
+  my_pr 1 "[]" "[]" "$(jq -c '.headRepository = {nameWithOwner: "alice/r"}' <<<"$OK")"
+  run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --no-cache --config "$CONFIG"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.prs[0] | [.remote, .head_remote]' <<<"$output")" = '["origin",null]' ]
+}
+
+@test "a babysit row with no clone has null clone_path, remote, and head_remote" {
+  fork_setup
+  rm -rf "$CLONE"
+  my_pr 1 "[]" "[]" "$OK"
+  run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --no-cache --config "$CONFIG"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.prs[0] | [.clone_path, .remote, .head_remote]' <<<"$output")" = '[null,null,null]' ]
+}
+
+@test "babysit closed lists my recently merged PRs" {
+  fixture search_prs__closed "[$(search_row o/r 9 me)]"
+  jq -cn '{state: "MERGED", closedAt: "2026-10-30T10:00:00Z", mergedAt: "2026-10-30T10:00:00Z",
+           mergedBy: {login: "bob"}}' >"$GH_STUB_DIR/pr_view__9.json"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.closed | map({repo, number, author, state, mergedBy})' <<<"$output")" = '[{"repo":"o/r","number":9,"author":"me","state":"MERGED","mergedBy":"bob"}]' ]
+}

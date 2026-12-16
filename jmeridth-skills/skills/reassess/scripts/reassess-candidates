@@ -255,6 +255,8 @@ PARALLEL=4
 # its updatedAt is unchanged: CI results and runs waiting for approval do not
 # bump updatedAt. My own PRs use neither, so theirs is the only TTL.
 CHECKS_TTL=1800
+# My own PRs read for babysit are reused for at most this many seconds.
+BABYSIT_TTL=300
 CACHE_VERSION=1
 # A cached push permission is looked up again after PERM_TTL seconds.
 PERM_TTL=86400
@@ -655,7 +657,7 @@ detail_all() {
   local planned misses fetched
   # shellcheck disable=SC2016 # all $names are jq variables
   planned=$(jq -c --slurpfile cache <(printf '%s' "$2") --arg now "$3" --arg login "$LOGIN" \
-    --argjson ttl "$CHECKS_TTL" --argjson bs "$((BABYSIT))" '
+    --argjson ttl "$CHECKS_TTL" --argjson bs "$((BABYSIT))" --argjson bsttl "$BABYSIT_TTL" '
     ($cache[0].prs // {}) as $c
     | map(((.repo | ascii_downcase) + "#" + (.number | tostring)) as $k
         | (.author != $login) as $theirs
@@ -666,7 +668,10 @@ detail_all() {
                bs: $wantbs,
                hit: (if $e != null and $e.updatedAt == .updatedAt and $e.isDraft == .isDraft
                         and ($e.facts | type) == "object"
-                        and (($wantbs | not) or $e.facts.bs == true)
+                        and (($wantbs | not)
+                             or ($e.facts.bs == true and $e.facts.mergeable != "UNKNOWN"
+                                 and (any($e.facts.checks.items[]?; .bucket == "pending") | not)
+                                 and ($age != null and $age >= 0 and $age < $bsttl)))
                         and (($theirs | not) or ($age != null and $age >= 0 and $age < $ttl))
                      then $e else null end)})' <<<"$1") || return 1
   misses=$(jq -c '[.[] | select(.hit == null) | {repo, number, drafty, theirs, bs}]' <<<"$planned")
@@ -1168,6 +1173,43 @@ sync_all() {
   printf '%s\n' "$rows"
 }
 
+# babysit_remotes <rows-json> <syncs-json>: add clone_path, remote, and
+# head_remote to each babysit row. remote names the clone's remote for the base
+# repo; head_remote the one for the head repo (remote itself for a same-repo
+# head). Each is null when the clone or a matching remote is missing.
+babysit_remotes() {
+  local rows="$1" syncs="$2" i n path repo head remote hremote
+  n=$(jq 'length' <<<"$rows") || return 1
+  for ((i = 0; i < n; i++)); do
+    # shellcheck disable=SC2016 # $s, $i are jq variables
+    IFS=$'\t' read -r repo head path < <(jq -r --argjson i "$i" --argjson s "$syncs" '
+      .[$i] as $r
+      | [$r.repo, ($r.head_repo // ""),
+         ([$s[] | select((.repo | ascii_downcase) == ($r.repo | ascii_downcase)) | .clone_path][0] // "")]
+      | map(if . == "" then "-" else . end) | @tsv' <<<"$rows")
+    remote="" hremote=""
+    [[ "$head" == "-" ]] && head=""
+    if [[ "$path" == "-" ]]; then
+      path=""
+    else
+      remote=$(remote_for "$path" "$repo") || remote=""
+      if [[ -z "$head" ]]; then
+        hremote=""
+      elif [[ "$(tr '[:upper:]' '[:lower:]' <<<"$head")" == "$(tr '[:upper:]' '[:lower:]' <<<"$repo")" ]]; then
+        hremote="$remote"
+      else
+        hremote=$(remote_for "$path" "$head") || hremote=""
+      fi
+    fi
+    # shellcheck disable=SC2016 # $i, $p, $r, $h are jq variables
+    rows=$(jq -c --argjson i "$i" --arg p "$path" --arg r "$remote" --arg h "$hremote" '
+      .[$i] += {clone_path: (if $p == "" then null else $p end),
+                remote: (if $r == "" then null else $r end),
+                head_remote: (if $h == "" then null else $h end)}' <<<"$rows") || return 1
+  done
+  printf '%s\n' "$rows"
+}
+
 BABYSIT=0
 
 main() {
@@ -1291,6 +1333,7 @@ main() {
     memo=$(load_memo "$state") || exit $?
     bm=$(babysit_memo "$prs" "$memo" "$now" "$((10#$max_auto))") || exit $?
     prs=$(jq -c .rows <<<"$bm")
+    prs=$(babysit_remotes "$prs" "$(sync_all "$cfg" "$prs")") || exit $?
     if [[ "$(jq -r .changed <<<"$bm")" == true ]]; then
       save_memo "$state" "$(jq -c .memo <<<"$bm")" "$now" ||
         echo "warning: could not write memo: $state" >&2
