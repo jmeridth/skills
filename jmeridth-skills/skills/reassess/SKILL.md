@@ -1,7 +1,7 @@
 ---
 name: reassess
 description: Scan open pull requests on the current repository, a repo passed in, or every monitored repo (refresh), surface the ones needing attention, and run the recommended review or comment work on its own in background subagents. Finds PRs you authored that have new comments, PRs you reviewed where the author has since pushed updates, and new PRs awaiting your review. Pings the operator only when blocked. `reassess babysit` drives my own open PRs to ready to merge unattended: merges the base on conflicts, fixes failing CI, and handles review comments. `reassess dedupe` also sweeps issues for duplicates through the issue-dedupe skill. Use when the user says "reassess", "reassess refresh", "assess PRs", "check my PRs", "any PR updates", "what PRs need my attention", "babysit my PRs", or "reassess and sweep issues". Hands off to the pr-comments and review skills when available.
-argument-hint: [babysit | dedupe] [owner/repo | refresh]
+argument-hint: [babysit | dedupe [all]] [owner/repo | refresh]
 ---
 
 ## Reassess Workflow
@@ -194,6 +194,14 @@ Only a `dedupe` argument turns this on. A request in words, such as "reassess ow
 - After step 5 starts its auto rows, invoke the `issue-dedupe` skill. Never reimplement its rules here; that skill and its script are the single source of truth for what counts as a duplicate and when to ask
 - Single repo: sweep that repo
 - `refresh`: sweep each distinct repo in this run's `prs` and `closed`. A configured repo with no PR activity this run is not swept
+- `dedupe all refresh`: sweep every repo the config covers. Get the list from the script, never by reading the config yourself:
+
+  ```bash
+  "$SCRIPT" --list-repos --config ~/.config/jmeridth-skills/config.yaml
+  ```
+
+  It prints a JSON array of `owner/name`. Org entries expand to their repos, minus excludes, archived repos and repos with issues turned off. It exits with the same codes as step 2; handle them the same way. `all` lists every repo's issues on each run, so suggest it for on-demand or daily runs, not a short `/loop`
+- `all` needs `refresh`. With `owner/repo` or no repo, print `reassess: dedupe all needs refresh` and stop
 - Fold its ask-first cases into this run's single ping. Report what it closed in one log line after the PR report, for example `Issue sweep: closed #12 as a duplicate of #9`, or `Issue sweep: nothing to close`
 
 ### When to ping the operator

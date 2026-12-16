@@ -20,6 +20,20 @@ if [[ "${1:-}" == "api" && "${2:-}" == "user" ]]; then
   exit 0
 fi
 
+# Org repo listing: answer from org_repos__<login>.json (a list of repository
+# nodes), one page. With no fixture, the owner does not exist.
+if [[ "${1:-}" == "api" && "${2:-}" == "graphql" && "$*" == *"query reassessOrgRepos"* ]]; then
+  login=""
+  for a in "$@"; do [[ "$a" == login=* ]] && login="${a#login=}"; done
+  if [[ -f "$dir/org_repos__$login.json" ]]; then
+    jq -c '{data: {repositoryOwner: {repositories: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: .}}}}' \
+      "$dir/org_repos__$login.json"
+  else
+    echo '{"data":{"repositoryOwner":null}}'
+  fi
+  exit 0
+fi
+
 # Batched PR query: answer each alias pK from the per-PR fixtures the helpers
 # write (pr_view__N, api_graphql__number_N, pr_checks__N), reshaped into the
 # GraphQL node the script reads. Checks are answered only for aliases whose
