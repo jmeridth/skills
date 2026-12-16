@@ -311,7 +311,7 @@ Start every `auto: true` row in one message, each as its own background subagent
 
    - Resolve a mechanical conflict (both sides added imports, a regenerated lockfile), then run the repo's tests and lint
    - On a pass, commit the merge: `git -C "$path" commit --signoff --no-edit`
-   - On a conflict that needs judgment (both sides changed the same logic) or a test or lint failure, run `git -C "$path" merge --abort`, push nothing from this step, and report it blocked with the reason and the files. Go on to the next steps
+   - On a conflict that needs judgment (both sides changed the same logic) or a test or lint failure, run `git -C "$path" merge --abort`, push nothing from this step, and report it blocked with the reason and the files. Then stop this PR for this run: skip steps 4 to 6, push nothing, and go to step 7
 
 4. **`comments`: run `pr-comments` in unattended mode**, passing the row's `trusted` list:
 
@@ -328,7 +328,8 @@ Start every `auto: true` row in one message, each as its own background subagent
    gh run view <run-id> --repo owner/repo --log-failed
    ```
 
-   - The failure is in code or tests the PR touched: fix it, run tests and lint, and commit with `--signoff`
+   - First check for leftovers with `git -C "$path" status --porcelain`. If it prints anything (for example a failed `pr-comments` change from step 4), make no CI code fix: report the CI blocker as blocked because of the leftover and push only the commits already made. The re-run path below may still run, since it changes no files
+   - The failure is in code or tests the PR touched: fix it and run tests and lint. Stage only the files you changed (`git -C "$path" add <file>...`, never `add -A` or `commit -a`), check `git -C "$path" diff --cached` holds only the fix, then commit with `--signoff`
    - It looks like flakiness or infrastructure (timeouts, lost runners, 5xx from a registry) and `rerun_done` is false: re-run once per head, then record it:
 
      ```bash
