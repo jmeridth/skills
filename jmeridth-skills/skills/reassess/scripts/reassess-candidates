@@ -1178,15 +1178,16 @@ sync_all() {
 # repo; head_remote the one for the head repo (remote itself for a same-repo
 # head). Each is null when the clone or a matching remote is missing.
 babysit_remotes() {
-  local rows="$1" syncs="$2" i n path repo head remote hremote
+  local rows="$1" syncs="$2" i n line path repo head remote hremote
   n=$(jq 'length' <<<"$rows") || return 1
   for ((i = 0; i < n; i++)); do
     # shellcheck disable=SC2016 # $s, $i are jq variables
-    IFS=$'\t' read -r repo head path < <(jq -r --argjson i "$i" --argjson s "$syncs" '
+    line=$(jq -r --argjson i "$i" --argjson s "$syncs" '
       .[$i] as $r
       | [$r.repo, ($r.head_repo // ""),
          ([$s[] | select((.repo | ascii_downcase) == ($r.repo | ascii_downcase)) | .clone_path][0] // "")]
-      | map(if . == "" then "-" else . end) | @tsv' <<<"$rows")
+      | map(if . == "" then "-" else . end) | @tsv' <<<"$rows") || return 1
+    IFS=$'\t' read -r repo head path <<<"$line"
     remote="" hremote=""
     [[ "$head" == "-" ]] && head=""
     if [[ "$path" == "-" ]]; then
@@ -1333,15 +1334,17 @@ main() {
     memo=$(load_memo "$state") || exit $?
     bm=$(babysit_memo "$prs" "$memo" "$now" "$((10#$max_auto))") || exit $?
     prs=$(jq -c .rows <<<"$bm")
-    prs=$(babysit_remotes "$prs" "$(sync_all "$cfg" "$prs")") || exit $?
+    syncs=$(sync_all "$cfg" "$prs") || exit $?
+    prs=$(babysit_remotes "$prs" "$syncs") || exit $?
     if [[ "$(jq -r .changed <<<"$bm")" == true ]]; then
       save_memo "$state" "$(jq -c .memo <<<"$bm")" "$now" ||
         echo "warning: could not write memo: $state" >&2
     fi
     # shellcheck disable=SC2016 # $closed, $bases, $prs are jq variables
     jq -c --slurpfile closed <(printf '%s' "$closed") --slurpfile bases <(printf '%s' "$bases") \
-      --slurpfile prs <(printf '%s' "$prs") --argjson deferred "$(jq .deferred <<<"$bm")" \
-      '{mode: "babysit", prs: $prs[0], closed: $closed[0], sync: [], truncated: .truncated,
+      --slurpfile prs <(printf '%s' "$prs") --slurpfile syncs <(printf '%s' "$syncs") \
+      --argjson deferred "$(jq .deferred <<<"$bm")" \
+      '{mode: "babysit", prs: $prs[0], closed: $closed[0], sync: $syncs[0], truncated: .truncated,
         deferred: $deferred, bases: $bases[0]}' <<<"$found"
     return 0
   fi

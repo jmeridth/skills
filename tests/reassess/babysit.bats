@@ -912,3 +912,12 @@ monitor:
   [ "$status" -eq 0 ]
   [ "$(jq -c '.closed | map({repo, number, author, state, mergedBy})' <<<"$output")" = '[{"repo":"o/r","number":9,"author":"me","state":"MERGED","mergedBy":"bob"}]' ]
 }
+
+@test "babysit reports the sync entry for each repo" {
+  fork_setup
+  echo scratch >>"$CLONE/f"
+  my_pr 1 "[]" "[]" "$OK"
+  run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --no-cache --config "$CONFIG"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.sync | map({repo, status, reason})' <<<"$output")" = '[{"repo":"o/r","status":"skipped","reason":"dirty tree"}]' ]
+}
