@@ -117,6 +117,38 @@ git_shim() {
   [ ! -e "$WT" ]
 }
 
+@test "prepare skips when my local branch has unpushed commits but is not checked out" {
+  git -C "$CLONE" checkout -q feat
+  echo local >>"$CLONE/f"
+  git -C "$CLONE" commit -q -am local
+  git -C "$CLONE" checkout -q main
+  prepare
+  [ "$status" -eq 0 ]
+  [ "$(field status)" = "skipped" ]
+  [ "$(field reason)" = "branch has unpushed commits" ]
+  [ "$(field checkout)" = "null" ]
+  [ "$(field path)" = "null" ]
+  [ ! -e "$WT" ]
+}
+
+@test "prepare is ready when my local branch is pushed but not checked out" {
+  git -C "$CLONE" checkout -q feat
+  git -C "$CLONE" checkout -q main
+  push_feat two
+  prepare
+  [ "$status" -eq 0 ]
+  [ "$(field status)" = "ready" ]
+}
+
+@test "status checks on my checkout take no optional locks" {
+  git -C "$CLONE" checkout -q feat
+  # shellcheck disable=SC2016 # the wrapper expands $* when it runs
+  git_shim 'case " $* " in *" status "*) case " $* " in *" --no-optional-locks "*) ;; *) echo "status without --no-optional-locks" >&2; exit 97 ;; esac ;; esac'
+  prepare
+  [ "$status" -eq 0 ]
+  [ "$(field status)" = "ready" ]
+}
+
 @test "prepare reuses a clean leftover worktree and moves it to the new head" {
   prepare
   [ "$(field status)" = "ready" ]

@@ -499,11 +499,11 @@ closed_details() {
 # Fields read for every PR. Comments, reviews and commits keep their newest
 # 100, files and review threads their first 100.
 PR_FIELDS='headRefOid
-comments(last: 100) { nodes { author { login } databaseId url authorAssociation createdAt body } }
-reviews(last: 100) { nodes { author { login } databaseId url authorAssociation submittedAt state body } }
+comments(last: 100) { nodes { author { login __typename } databaseId url authorAssociation createdAt body } }
+reviews(last: 100) { nodes { author { login __typename } databaseId url authorAssociation submittedAt state body } }
 commits(last: 100) { nodes { commit { committedDate authors(first: 10) { nodes { user { login } } } } } }
 files(first: 100) { nodes { path } }
-reviewThreads(first: 100) { nodes { isResolved comments(first: 100) { nodes { databaseId url author { login } authorAssociation createdAt } } } }'
+reviewThreads(first: 100) { nodes { isResolved comments(first: 100) { nodes { databaseId url author { login __typename } authorAssociation createdAt } } } }'
 
 # Merge facts read for my own PRs in babysit mode.
 BABYSIT_FIELDS='mergeable mergeStateStatus reviewDecision baseRefName headRefName headRepository { nameWithOwner }'
@@ -556,13 +556,22 @@ def checks_of:
                     else "pending" end)}]}
       end
   end;
+# GraphQL gives a bot login without the "[bot]" suffix that REST and the trust
+# rule use. In babysit mode, add it back for any Bot actor.
+def bot_login($bs):
+  if $bs and (.author.__typename // "") == "Bot" and (.author.login | type) == "string"
+     and (.author.login | endswith("[bot]") | not)
+  then .author.login += "[bot]" else . end;
 def facts($bs):
   if . == null then error("pull request not found") else . end
   | {head_sha: .headRefOid,
-     comments: [.comments.nodes[]?], reviews: [.reviews.nodes[]?],
+     comments: [.comments.nodes[]? | bot_login($bs)], reviews: [.reviews.nodes[]? | bot_login($bs)],
      commits: [.commits.nodes[]? | .commit
                | {committedDate, authors: [.authors.nodes[]? | {login: .user.login}]}],
-     files: [.files.nodes[]?.path], threads: [.reviewThreads.nodes[]?],
+     files: [.files.nodes[]?.path],
+     threads: [.reviewThreads.nodes[]?
+               | if $bs and (.comments.nodes | type) == "array"
+                 then .comments.nodes |= map(bot_login($bs)) else . end],
      checks: checks_of, awaiting: [],
      bs: $bs,
      mergeable: (if $bs then .mergeable else null end),
@@ -842,17 +851,20 @@ def babysit($perms; $bases; $memo):
         | {who: (.author.login // "ghost"), at: .submittedAt, id: .databaseId, url, kind: "review",
            state,
            trivial: (.state == "COMMENTED" and ((.body // "") == "")), resolved: false}),
-      ($f.threads[]? | .isResolved as $res | .comments.nodes[]?
+      ($f.threads[]? | .isResolved as $res
+        | (([.comments.nodes[]?] | max_by(.createdAt // "") | .author.login?) == $login) as $answered
+        | .comments.nodes[]?
         | {who: (.author.login // "ghost"), at: .createdAt, id: .databaseId, url,
-           kind: "inline", trivial: false, resolved: ($res // false)})
+           kind: "inline", trivial: false, resolved: ($res // false), answered: $answered})
     ]
   | map(select(.who != $login) | . + {trusted: trusted($perms; $pr.repo)}) as $all
   # Feedback, as bucket A counts it: not trivial, not in a resolved thread, and
   # from a bot only inline. An approval is never feedback. Live means newer
-  # than my last activity, or in an unresolved thread.
+  # than my last activity, or in an unresolved thread whose newest comment is
+  # not mine (a thread I answered last waits on the reviewer).
   | [$all[] | select((.trivial | not) and (.resolved | not) and .state != "APPROVED"
                      and ((.who | isbot | not) or .kind == "inline"))
-     | . + {live: (.kind == "inline" or (.at != null and .at > $my_at))}] as $ev
+     | . + {live: ((.kind == "inline" and (.answered | not)) or (.at != null and .at > $my_at))}] as $ev
   | (($pr.repo | ascii_downcase) + "#" + ($pr.number | tostring) + "/babysit") as $mk
   | (($memo[$mk] | objects | .pinged) // [] | if type == "array" then map(tostring) else [] end) as $pinged
   | any($ev[]; .trusted and .live) as $comments
@@ -873,7 +885,8 @@ def babysit($perms; $bases; $memo):
       (if ($untrusted | length) > 0 then "untrusted_comments" else empty end),
       (if ($ci_failing | length) > 0 then "ci_failing" else empty end),
       (if $on_main then "ci_failing_on_main" else empty end),
-      (if $pending then "ci_pending" else empty end),
+      # GitHub has not computed mergeability yet: check again soon.
+      (if $pending or $f.mergeable == "UNKNOWN" then "ci_pending" else empty end),
       (if $awaiting then "awaiting_review" else empty end)
     ] as $names
   | {
@@ -910,15 +923,14 @@ babysit_all() {
 BS_ATTEMPT_CAP=3
 BS_IN_PROGRESS=1800
 
-# babysit_memo <rows-json> <memo-json> <now> <max-auto>: fill each blocker's
-# attempts and capped from the PR's babysit memo entry, recompute status, and
-# set in_progress, rerun_done and auto. auto goes to the first max-auto rows
-# that need work and are not in progress; the rest of those count in
-# deferred. A blocker absent from a row has its count dropped from the memo.
-# Prints {rows, memo, changed, deferred}; changed says the memo needs writing.
+# babysit_memo <rows-json> <memo-json> <now>: fill each blocker's attempts and
+# capped from the PR's babysit memo entry, recompute status, and set
+# in_progress and rerun_done. A blocker absent from a row has its count dropped
+# from the memo. Prints {rows, memo, changed}; changed says the memo needs
+# writing.
 babysit_memo() {
   # shellcheck disable=SC2016 # all $names are jq variables
-  jq -c --slurpfile rows <(printf '%s' "$1") --arg now "$3" --argjson max "$4" \
+  jq -c --slurpfile rows <(printf '%s' "$1") --arg now "$3" \
     --argjson cap "$BS_ATTEMPT_CAP" --argjson busy "$BS_IN_PROGRESS" "$BS_STATUS_JQ"'
     . as $memo
     | ($memo | with_entries(.key |= ascii_downcase)) as $m
@@ -949,12 +961,24 @@ babysit_memo() {
                       | .[$k] = ($e + {attempts: $kept, at: $now}))
             | .changed = true
           else . end)
-    | reduce range(0; .rows | length) as $i (. + {n: 0, deferred: 0};
-        .rows[$i] as $p
-        | ($p.status == "needs_work" and ($p.in_progress | not)) as $eligible
-        | if $eligible and .n < $max then .rows[$i].auto = true | .n += 1
-          else .rows[$i].auto = false | (if $eligible then .deferred += 1 else . end) end)
-    | {rows, memo, changed, deferred}' <<<"$2" || return 1
+    | {rows, memo, changed}' <<<"$2" || return 1
+}
+
+# babysit_auto <rows-json> <max-auto>: set auto on the first max-auto rows
+# that need work, are not in progress, and have a clone and a head remote to
+# work from. The other rows that need work and are not in progress, but could
+# run, count in deferred. Rows with no clone or no head remote are never auto
+# and never deferred. Prints {rows, deferred}.
+babysit_auto() {
+  # shellcheck disable=SC2016 # $max is a jq variable
+  jq -c --argjson max "$2" '
+    reduce range(0; length) as $i ({rows: ., n: 0, deferred: 0};
+      .rows[$i] as $p
+      | ($p.status == "needs_work" and ($p.in_progress | not)
+         and $p.clone_path != null and $p.head_remote != null) as $eligible
+      | if $eligible and .n < $max then .rows[$i].auto = true | .n += 1
+        else .rows[$i].auto = false | (if $eligible then .deferred += 1 else . end) end)
+    | {rows, deferred}' <<<"$1" || return 1
 }
 
 AUTO_ACTIONS='["review", "comments"]'
@@ -1129,7 +1153,7 @@ sync_repo() {
     sync_row "$repo" skipped "not on default branch" "$path"
     return 0
   fi
-  if [[ -n "$(git -C "$path" status --porcelain)" ]]; then
+  if [[ -n "$(git -C "$path" --no-optional-locks status --porcelain)" ]]; then
     sync_row "$repo" skipped "dirty tree" "$path"
     return 0
   fi
@@ -1215,7 +1239,7 @@ BABYSIT=0
 
 main() {
   local repo="" config="" dump_config=0 dump_queries=0 cfg queries found now prs syncs top
-  local window="3d" window_secs since closed memo applied max_auto="" cache details perms bases bm
+  local window="3d" window_secs since closed memo applied max_auto="" cache details perms bases bm ba
   local state="${XDG_STATE_HOME:-$HOME/.local/state}/jmeridth-skills/reassess-acted.json"
   local cache_path="${XDG_STATE_HOME:-$HOME/.local/state}/jmeridth-skills/reassess-cache.json"
   local -a record=()
@@ -1332,10 +1356,12 @@ main() {
     # Read the memo again: a babysit subagent may have recorded an attempt
     # while this scan ran, and the write below must not drop it.
     memo=$(load_memo "$state") || exit $?
-    bm=$(babysit_memo "$prs" "$memo" "$now" "$((10#$max_auto))") || exit $?
+    bm=$(babysit_memo "$prs" "$memo" "$now") || exit $?
     prs=$(jq -c .rows <<<"$bm")
     syncs=$(sync_all "$cfg" "$prs") || exit $?
     prs=$(babysit_remotes "$prs" "$syncs") || exit $?
+    ba=$(babysit_auto "$prs" "$((10#$max_auto))") || exit $?
+    prs=$(jq -c .rows <<<"$ba")
     if [[ "$(jq -r .changed <<<"$bm")" == true ]]; then
       save_memo "$state" "$(jq -c .memo <<<"$bm")" "$now" ||
         echo "warning: could not write memo: $state" >&2
@@ -1343,7 +1369,7 @@ main() {
     # shellcheck disable=SC2016 # $closed, $bases, $prs are jq variables
     jq -c --slurpfile closed <(printf '%s' "$closed") --slurpfile bases <(printf '%s' "$bases") \
       --slurpfile prs <(printf '%s' "$prs") --slurpfile syncs <(printf '%s' "$syncs") \
-      --argjson deferred "$(jq .deferred <<<"$bm")" \
+      --argjson deferred "$(jq .deferred <<<"$ba")" \
       '{mode: "babysit", prs: $prs[0], closed: $closed[0], sync: $syncs[0], truncated: .truncated,
         deferred: $deferred, bases: $bases[0]}' <<<"$found"
     return 0

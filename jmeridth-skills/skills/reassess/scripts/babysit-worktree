@@ -20,7 +20,8 @@ ${XDG_STATE_HOME:-~/.local/state}/jmeridth-skills/babysit/<owner>/<repo>/<number
 prepare fetches <head-ref> from <head-remote> and prints
   {"status": "ready|busy|dirty_leftover|skipped", "path": ..., "push_remote": ...,
    "push_ref": "refs/heads/<head-ref>", "checkout": ..., "reason": ...}
-  skipped         no head remote, or the fetch failed (the branch is gone)
+  skipped         no head remote, the fetch failed (the branch is gone), or
+                  my local branch, not checked out, has unpushed commits
   dirty_leftover  the worktree has uncommitted changes or unpushed commits,
                   or the path holds something else; nothing is discarded
   busy            my own checkout of the branch is dirty, has unpushed
@@ -88,7 +89,7 @@ is_clone_worktree() {
 # is_dirty <path>: true when the tree has changes or git cannot read it.
 is_dirty() {
   local changes
-  changes=$(git -C "$1" status --porcelain 2>/dev/null) || return 0
+  changes=$(git -C "$1" --no-optional-locks status --porcelain 2>/dev/null) || return 0
   [[ -n "$changes" ]]
 }
 
@@ -281,6 +282,12 @@ cmd_prepare() {
     fi
     if has_commits_outside "$clone" "refs/heads/$head_ref" "$remote_ref"; then
       emit_prepare busy "" "" "$checkout" "branch has unpushed commits"
+    fi
+  elif git -C "$clone" show-ref -q --verify "refs/heads/$head_ref"; then
+    # My local branch is not checked out but may still hold commits I have not
+    # pushed yet. Pushing past them would leave me a diverged branch.
+    if has_commits_outside "$clone" "refs/heads/$head_ref" "$remote_ref"; then
+      emit_prepare skipped "" "" "" "branch has unpushed commits"
     fi
   fi
 

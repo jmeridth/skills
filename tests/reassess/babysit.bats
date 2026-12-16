@@ -475,6 +475,58 @@ OK='{"baseRefName":"main","reviewDecision":"APPROVED","mergeable":"MERGEABLE","m
   [ "$(jq -c '.prs[0].trusted' <<<"$output")" = '["coderabbitai[bot]"]' ]
 }
 
+@test "a bot in GraphQL form (bare login, __typename Bot) is trusted without a lookup" {
+  my_pr 1 "[]" "[]" "$OK"
+  threads 1 '[{"isResolved":false,"comments":{"nodes":[{"author":{"login":"coderabbitai","__typename":"Bot"},"authorAssociation":"NONE","createdAt":"2026-10-25T00:00:00Z","databaseId":7,"url":"u"}]}}]'
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(bs_status)" = needs_work ]
+  [ "$(bs_names)" = '["comments"]' ]
+  [ "$(jq -c '.prs[0].trusted' <<<"$output")" = '["coderabbitai[bot]"]' ]
+  [ "$(grep -c 'permission' "$GH_STUB_DIR/calls.log" || true)" -eq 0 ]
+}
+
+@test "babysit asks GraphQL for the author type" {
+  my_pr 1 "[]" "[]" "$OK"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  grep -q 'author { login __typename }' "$GH_STUB_DIR/calls.log"
+}
+
+@test "an unresolved thread I answered last is not comments" {
+  my_pr 1 "[]" "[$(rv carol 2026-10-15T00:00:00Z CHANGES_REQUESTED fix)]" \
+    "$(jq -c '.reviewDecision = "CHANGES_REQUESTED"' <<<"$OK")"
+  threads 1 '[{"isResolved":false,"comments":{"nodes":[
+    {"author":{"login":"carol"},"authorAssociation":"MEMBER","createdAt":"2026-10-21T00:00:00Z","databaseId":8,"url":"u8"},
+    {"author":{"login":"me"},"authorAssociation":"OWNER","createdAt":"2026-10-22T00:00:00Z","databaseId":9,"url":"u9"}]}}]'
+  perm carol write
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(bs_status)" = waiting_on_review ]
+  [ "$(bs_names)" = '["awaiting_review"]' ]
+}
+
+@test "an unresolved thread with a reply after mine is comments" {
+  my_pr 1 "[]" "[]" "$OK"
+  threads 1 '[{"isResolved":false,"comments":{"nodes":[
+    {"author":{"login":"carol"},"authorAssociation":"MEMBER","createdAt":"2026-10-21T00:00:00Z","databaseId":8,"url":"u8"},
+    {"author":{"login":"me"},"authorAssociation":"OWNER","createdAt":"2026-10-22T00:00:00Z","databaseId":9,"url":"u9"},
+    {"author":{"login":"carol"},"authorAssociation":"MEMBER","createdAt":"2026-10-23T00:00:00Z","databaseId":10,"url":"u10"}]}}]'
+  perm carol write
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(bs_status)" = needs_work ]
+  [ "$(bs_names)" = '["comments"]' ]
+}
+
+@test "mergeable UNKNOWN is ci_pending and waiting_on_ci, not ready" {
+  my_pr 1 "[]" "[]" "$(jq -c '.mergeable = "UNKNOWN"' <<<"$OK")"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(bs_status)" = waiting_on_ci ]
+  [ "$(bs_names)" = '["ci_pending"]' ]
+}
+
 @test "REVIEW_REQUIRED alone is waiting_on_review" {
   my_pr 1 "[]" "[]" "$(jq -c '.reviewDecision = "REVIEW_REQUIRED"' <<<"$OK")"
   run_bs --no-cache
@@ -592,6 +644,12 @@ OK='{"baseRefName":"main","reviewDecision":"APPROVED","mergeable":"MERGEABLE","m
 rec() { "$SCRIPT" --state "$STATE" --record "$1" "$2" "${3:-sha1}"; }
 bs_entry() { jq -c --arg k "${1:-o/r#1/babysit}" '.[$k]' "$STATE"; }
 CONFLICT="$(jq -c '.mergeable = "CONFLICTING"' <<<"$OK")"
+# Rows only go auto with a clone and a head remote: CONFLICT_HEAD names the
+# head repo, and run_bs_clone runs against the clone fork_setup makes.
+CONFLICT_HEAD="$(jq -c '.headRepository = {nameWithOwner: "o/r"}' <<<"$CONFLICT")"
+run_bs_clone() {
+  run --separate-stderr "$SCRIPT" --babysit --state "$STATE" "$@" --config "$CONFIG"
+}
 
 @test "babysit records increment attempts per blocker across heads" {
   rec 'O/R#1' babysit:conflict sha1
@@ -658,18 +716,20 @@ CONFLICT="$(jq -c '.mergeable = "CONFLICTING"' <<<"$OK")"
 }
 
 @test "an attempt under 30 minutes old is in_progress and not auto" {
+  fork_setup
   REASSESS_NOW="2026-10-30T23:45:00Z" rec 'o/r#1' babysit:conflict
-  my_pr 1 "[]" "[]" "$CONFLICT"
-  run_bs --no-cache
+  my_pr 1 "[]" "[]" "$CONFLICT_HEAD"
+  run_bs_clone --no-cache
   [ "$status" -eq 0 ]
   [ "$(jq -r '.prs[0] | [.in_progress, .auto] | map(tostring) | join(",")' <<<"$output")" = "true,false" ]
   [ "$(jq -r .deferred <<<"$output")" = 0 ]
 }
 
 @test "an attempt 31 minutes old is no longer in_progress" {
+  fork_setup
   REASSESS_NOW="2026-10-30T23:29:00Z" rec 'o/r#1' babysit:conflict
-  my_pr 1 "[]" "[]" "$CONFLICT"
-  run_bs --no-cache
+  my_pr 1 "[]" "[]" "$CONFLICT_HEAD"
+  run_bs_clone --no-cache
   [ "$status" -eq 0 ]
   [ "$(jq -r '.prs[0] | [.in_progress, .auto] | map(tostring) | join(",")' <<<"$output")" = "false,true" ]
 }
@@ -678,8 +738,9 @@ CONFLICT="$(jq -c '.mergeable = "CONFLICTING"' <<<"$OK")"
   rec 'o/r#1' babysit:conflict
   rec 'o/r#1' babysit-done
   [ "$(bs_entry | jq -c '[.in_progress_at, .attempts.conflict]')" = '[null,1]' ]
-  my_pr 1 "[]" "[]" "$CONFLICT"
-  run_bs --no-cache
+  fork_setup
+  my_pr 1 "[]" "[]" "$CONFLICT_HEAD"
+  run_bs_clone --no-cache
   [ "$status" -eq 0 ]
   [ "$(jq -r '.prs[0] | [.in_progress, .auto] | map(tostring) | join(",")' <<<"$output")" = "false,true" ]
 }
@@ -717,12 +778,13 @@ CONFLICT="$(jq -c '.mergeable = "CONFLICTING"' <<<"$OK")"
 }
 
 @test "babysit max-auto defaults to 3 and honors the flag" {
-  for n in 1 2 3 4; do my_pr "$n" "[]" "[]" "$CONFLICT"; done
-  run_bs --no-cache
+  fork_setup
+  for n in 1 2 3 4; do my_pr "$n" "[]" "[]" "$CONFLICT_HEAD"; done
+  run_bs_clone --no-cache
   [ "$status" -eq 0 ]
   [ "$(jq '[.prs[] | select(.auto)] | length' <<<"$output")" -eq 3 ]
   [ "$(jq .deferred <<<"$output")" -eq 1 ]
-  run_bs --no-cache --max-auto 1
+  run_bs_clone --no-cache --max-auto 1
   [ "$status" -eq 0 ]
   [ "$(jq '[.prs[] | select(.auto)] | length' <<<"$output")" -eq 1 ]
   [ "$(jq .deferred <<<"$output")" -eq 3 ]
@@ -902,6 +964,21 @@ monitor:
   run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --no-cache --config "$CONFIG"
   [ "$status" -eq 0 ]
   [ "$(jq -c '.prs[0] | [.clone_path, .remote, .head_remote]' <<<"$output")" = '[null,null,null]' ]
+}
+
+@test "a needs_work row with no clone or no head remote is never auto and not deferred" {
+  fork_setup
+  my_pr 1 "[]" "[]" "$(jq -c '.mergeable = "CONFLICTING" | .headRepository = {nameWithOwner: "alice/r"}' <<<"$OK")"
+  my_pr 2 "[]" "[]" "$(jq -c '.mergeable = "CONFLICTING" | .headRepository = {nameWithOwner: "o/r"}' <<<"$OK")"
+  run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --no-cache --max-auto 1 --config "$CONFIG"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.prs[] | {number, status, auto, head_remote}] | sort_by(.number)' <<<"$output")" = '[{"number":1,"status":"needs_work","auto":false,"head_remote":null},{"number":2,"status":"needs_work","auto":true,"head_remote":"origin"}]' ]
+  [ "$(jq .deferred <<<"$output")" -eq 0 ]
+  rm -rf "$CLONE"
+  run --separate-stderr "$SCRIPT" --babysit --state "$STATE" --no-cache --config "$CONFIG"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.prs[] | .auto]' <<<"$output")" = '[false,false]' ]
+  [ "$(jq .deferred <<<"$output")" -eq 0 ]
 }
 
 @test "babysit closed lists my recently merged PRs" {
