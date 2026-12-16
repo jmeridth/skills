@@ -1,7 +1,7 @@
 ---
 name: pr-comments
 description: Fetch, assess, and address PR review comments — fix valid ones, explain why invalid ones are skipped, reply with commit links, and resolve threads.
-argument-hint: [pr-url | pr-number | owner/repo#number]
+argument-hint: "[pr-url | pr-number | owner/repo#number] | unattended owner/repo#number worktree=PATH trusted=LOGIN,LOGIN"
 ---
 
 ## PR Comments Workflow
@@ -31,11 +31,13 @@ For each unresolved comment:
 
 ### 3. Wait for approval
 
+- In unattended mode, skip this step (see "Unattended mode")
 - Show the assessment to the user and wait for confirmation before making changes or posting replies
 - The user may override individual assessments (e.g., "skip that one" or "actually fix that")
 
 ### 4. Implement fixes
 
+- In unattended mode, make the changes in the given worktree, commit, and do not push (see "Unattended mode")
 - Make all approved code changes on the current branch
 - Never write review history into code. A comment like `// now uses X instead of Y per review` describes the diff, and nobody reading the file later sees the diff. Drop "now", "instead of", "for now", and "new". Keep only the constraint, in the present tense.
 - Run tests and linting to verify nothing is broken
@@ -43,6 +45,8 @@ For each unresolved comment:
 - Push to the branch
 
 ### 5. Reply and resolve
+
+In unattended mode, do not post or resolve anything. Return the replies as JSON instead (see "Unattended mode").
 
 For each comment, determine if it is a **review thread comment** (inline code comment on the diff) or a **top-level issue comment** (posted on the PR conversation tab):
 
@@ -78,10 +82,43 @@ For each comment, determine if it is a **review thread comment** (inline code co
 ### Rules
 
 - Always @mention the comment author's GitHub handle at the start of every reply so they get notified
-- Never post replies or resolve threads without user approval
+- Never post replies or resolve threads without user approval. In unattended mode, the caller's approval to run unattended replaces the per-reply approval.
 - Always run tests and lint before committing
 - Always sign off commits
 - When posting PR reviews with inline comments via `gh api`, pass the full JSON body via stdin using `cat <<'EOF' | gh api ... --input -`. The `-f`/`-F` flags cannot properly serialize the `comments` array and will produce 422 errors
 - One commit per batch of comment fixes is fine — no need for one commit per comment unless the changes are unrelated
 - If a comment requires a change that conflicts with another comment, flag it to the user
 - If a comment references code outside the PR diff, read the full file before assessing
+
+### Unattended mode
+
+A caller such as `reassess` babysit passes `unattended owner/repo#number worktree=<path> trusted=<login,login,...>`. The caller pushes and posts the replies itself, so every "Addressed in" link points at a pushed commit. Without `unattended`, none of this applies.
+
+- Skip step 3. Do not wait for approval.
+- Act only on comments from the `trusted` logins. Leave all other comments untouched and list them in `skipped`.
+- Do all work in `worktree`. Run tests and lint, then commit with `--signoff`.
+- Never push, reply, or resolve a thread.
+- Write each reply body under the Tone rules and the @mention rule. For a fix, leave out the commit link, since the caller adds it from `commit`.
+- Declined and out-of-scope replies set `resolve: true` on review threads. Put out-of-scope items that merit a follow-up issue in `out_of_scope`.
+- If tests or lint still fail after a repair attempt, discard nothing, commit nothing more, and return `blocked` with the reason.
+
+Return one fenced JSON block and nothing else that the caller must parse:
+
+```json
+{
+  "status": "ok|blocked",
+  "commits": ["<sha>"],
+  "replies": [
+    {
+      "kind": "thread|issue",
+      "id": "<thread node id or comment id>",
+      "body": "",
+      "commit": "<sha or null>",
+      "resolve": true
+    }
+  ],
+  "out_of_scope": [""],
+  "skipped": [""],
+  "reason": ""
+}
+```
