@@ -13,14 +13,17 @@ EX_UNAUTH=4
 usage() {
   cat <<'USAGE'
 Usage:
-  reassess-candidates [--closed-since WINDOW] [--state PATH] [--max-auto N]
-                      [--cache PATH | --no-cache] owner/repo
-  reassess-candidates [--closed-since WINDOW] [--state PATH] [--max-auto N]
-                      [--cache PATH | --no-cache] --config PATH
+  reassess-candidates [--babysit] [--closed-since WINDOW] [--state PATH]
+                      [--max-auto N] [--cache PATH | --no-cache] owner/repo
+  reassess-candidates [--babysit] [--closed-since WINDOW] [--state PATH]
+                      [--max-auto N] [--cache PATH | --no-cache] --config PATH
   reassess-candidates [--state PATH] --record OWNER/REPO#N ACTION HEAD_SHA
   reassess-candidates --dump-config --config PATH
   reassess-candidates --dump-queries [--closed-since WINDOW] (owner/repo | --config PATH)
   reassess-candidates --help
+
+--babysit drives my own open PRs to ready-to-merge. It searches only PRs I
+authored, open and recently closed, and reads merge facts for them.
 
 --closed-since sets how far back the recently closed list looks, as a
 number of days or hours (3d, 24h). Default 3d.
@@ -31,7 +34,7 @@ A row whose action was recorded at its current head SHA is marked acted and
 never auto-runs again until the head moves.
 
 --max-auto caps how many rows get auto: true in one run, in sort order.
-Default 5. Rows past the cap are counted in "deferred".
+Default 5, or 3 with --babysit. Rows past the cap are counted in "deferred".
 
 --cache is a snapshot of what GitHub returned for each PR, so a PR whose
 updatedAt has not moved is not read again. Someone else's PR is still read
@@ -43,7 +46,11 @@ Deleting it is always safe. --no-cache neither reads nor writes it.
 --record writes ACTION (review, comments, or ci) at HEAD_SHA for one PR to
 the memo and prunes entries older than 30 days. It needs no gh auth. A ci
 entry marks the PR's diff as scanned for CI safety at that head; it is kept
-apart from the review or comments entry.
+apart from the review or comments entry. Babysit actions update the PR's
+babysit entry instead: babysit:BLOCKER (conflict, behind, comments,
+ci_failing) counts an attempt and marks it in progress, babysit-done clears
+in progress, rerun notes CI re-run at HEAD_SHA, and pinged:TOKEN remembers a
+ping (letters, digits, - and _), keeping the newest 200.
 
 Exit codes: 1 generic, 2 config error, 3 rate limit, 4 gh not authenticated.
 USAGE
@@ -149,17 +156,20 @@ run_gh() {
   return "$EX_GENERIC"
 }
 
-# build_queries <config-json> <login> <with-open> <closed-since>: print a JSON
+# build_queries <config-json> <login> <with-open> <closed-since> [babysit]: print a JSON
 # array of search queries, one per (org or repo chunk) x role. Repo entries
 # share queries, ten per chunk. With-open (true/false) adds an unfiltered
 # open-PR query per chunk, which single-repo mode needs to find PRs I have not
 # touched. Closed-since (an ISO timestamp) adds closed-state queries, marked
 # state "closed", for PRs I reviewed or commented on that closed since then.
+# Babysit (true/false) keeps only the author role, open and closed, and drops
+# the unfiltered open query.
 build_queries() {
-  # shellcheck disable=SC2016 # $login, $open and $since are jq variables
-  jq -c --arg login "$2" --argjson open "${3:-false}" --arg since "$4" '
-    ["review-requested", "author", "reviewed-by", "commenter"] as $roles
-    | ["reviewed-by", "commenter"] as $closed_roles
+  # shellcheck disable=SC2016 # $login, $open, $since and $bs are jq variables
+  jq -c --arg login "$2" --argjson open "${3:-false}" --arg since "$4" \
+    --argjson bs "${5:-false}" '
+    (if $bs then ["author"] else ["review-requested", "author", "reviewed-by", "commenter"] end) as $roles
+    | (if $bs then ["author"] else ["reviewed-by", "commenter"] end) as $closed_roles
     | ["--state", "closed", "--closed", (">=" + $since), "--archived=false"] as $closed
     | ["--state", "open", "--archived=false"] as $common
     | ([.monitor[] | select(.kind == "org") | .org] | unique_by(ascii_downcase)) as $orgs
@@ -172,7 +182,7 @@ build_queries() {
         ($chunks[] as $c | $roles[] as $r
           | {role: $r, scope: ("repo:" + ($c | join(" repo:"))),
              args: (["--" + $r, $login] + [$c[] | ("--repo", .)] + $common)}),
-        (if $open then $chunks[] as $c
+        (if $open and ($bs | not) then $chunks[] as $c
           | {role: "open", scope: ("repo:" + ($c | join(" repo:"))),
              args: ([$c[] | ("--repo", .)] + $common)}
         else empty end),
@@ -245,7 +255,11 @@ PARALLEL=4
 # its updatedAt is unchanged: CI results and runs waiting for approval do not
 # bump updatedAt. My own PRs use neither, so theirs is the only TTL.
 CHECKS_TTL=1800
+# My own PRs read for babysit are reused for at most this many seconds.
+BABYSIT_TTL=300
 CACHE_VERSION=1
+# A cached push permission is looked up again after PERM_TTL seconds.
+PERM_TTL=86400
 
 # reap_jobs: wait for every pid in the caller's pids array, fold their exit
 # codes into the caller's rc (a rate limit wins over other failures), and
@@ -300,36 +314,157 @@ load_cache() {
   if [[ -n "$path" && -f "$path" ]] &&
     jq -ce --argjson v "$CACHE_VERSION" --arg login "$LOGIN" '
       select(type == "object" and .version == $v and .login == $login
-             and (.prs | type) == "object" and (.closed | type) == "object")' \
+             and (.prs | type) == "object" and (.closed | type) == "object")
+      | .perms = (if (.perms | type) == "object" then .perms else {} end)' \
       "$path" 2>/dev/null; then
     return 0
   fi
   jq -cn --argjson v "$CACHE_VERSION" --arg login "$LOGIN" \
-    '{version: $v, login: $login, prs: {}, closed: {}}'
+    '{version: $v, login: $login, prs: {}, closed: {}, perms: {}}'
 }
 
-# save_cache <path> <details-json> <closed-json>: write the cache for the PRs
-# seen this run, so PRs that left the searches drop out. A failed write only
-# warns.
+# save_cache <path> <details-json> <closed-json> [perms-json]: write the cache
+# for the PRs seen this run, so PRs that left the searches drop out. Perms is
+# the push permission map (default empty). A failed write only warns.
 save_cache() {
-  local path="$1" tmp
+  local path="$1" tmp perms="${4:-}"
+  [[ -n "$perms" ]] || perms='{}'
   [[ -n "$path" ]] || return 0
   if ! mkdir -p "$(dirname "$path")" 2>/dev/null || ! tmp=$(mktemp "$path.XXXXXX" 2>/dev/null); then
     echo "warning: could not write cache: $path" >&2
     return 0
   fi
   # shellcheck disable=SC2016 # $v, $login, $closed are jq variables
-  if jq -c --argjson v "$CACHE_VERSION" --arg login "$LOGIN" --slurpfile closed <(printf '%s' "$3") '
+  if jq -c --argjson v "$CACHE_VERSION" --arg login "$LOGIN" --slurpfile closed <(printf '%s' "$3") \
+    --slurpfile perms <(printf '%s' "$perms") '
       def key: (.repo | ascii_downcase) + "#" + (.number | tostring);
       {version: $v, login: $login,
        prs: (map({key: key, value: {updatedAt, isDraft, fetched_at, facts}}) | from_entries),
-       closed: ($closed[0] | map({key: key, value: {state, closedAt, mergedBy}}) | from_entries)}' \
+       closed: ($closed[0] | map({key: key, value: {state, closedAt, mergedBy}}) | from_entries),
+       perms: $perms[0]}' \
     <<<"$2" >"$tmp" && mv "$tmp" "$path"; then
     return 0
   fi
   rm -f "$tmp"
   echo "warning: could not write cache: $path" >&2
 }
+
+# fetch_perm <item-json>: look up one commenter's permission on a repo. The
+# item is {repo, login}. Print {key, permission, at}; key is the lowercased
+# repo and the login. A rate limit returns 3. Any other failure (a deleted
+# account, no access to the collaborator list) records "none".
+fetch_perm() {
+  local repo login out rc=0
+  repo=$(jq -r .repo <<<"$1") || return 1
+  login=$(jq -r .login <<<"$1") || return 1
+  out=$(run_gh api "repos/$repo/collaborators/$login/permission" --jq .permission 2>/dev/null) || rc=$?
+  if ((rc == EX_RATE_LIMIT)); then
+    echo "rate limited: permission lookup for $login on $repo" >&2
+    return "$EX_RATE_LIMIT"
+  fi
+  ((rc == 0)) || out=none
+  jq -cn --arg repo "$repo" --arg login "$login" --arg p "$out" \
+    --arg at "${PERM_NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" \
+    '{key: (($repo | ascii_downcase) + "/" + $login),
+      permission: (if $p == "" then "none" else $p end), at: $at}'
+}
+
+# perms_all <details-json> <cached-perms-json> <now-utc>: print the merged map
+# {key: {permission, at}} for everyone but me and bots who commented, reviewed
+# or replied in a thread on my PRs. Entries younger than PERM_TTL are reused;
+# older ones are looked up again. Entries nobody needs any more drop out.
+perms_all() {
+  local todo fetched
+  # shellcheck disable=SC2016 # all $names are jq variables
+  todo=$(jq -c --slurpfile c <(printf '%s' "$2") --arg now "$3" --arg login "$LOGIN" \
+    --argjson ttl "$PERM_TTL" '
+    [.[] | select(.author == $login) | . as $pr
+      | [($pr.facts.comments[]?, $pr.facts.reviews[]?, $pr.facts.threads[]?.comments.nodes[]?)
+         | (.author.login // "ghost")]
+      | unique[] | select(endswith("[bot]") | not) | select(. != $login)
+      | {repo: $pr.repo, login: .}]
+    | unique_by((.repo | ascii_downcase) + "/" + .login)
+    | map(((.repo | ascii_downcase) + "/" + .login) as $k
+        | (try (($now | fromdateiso8601) - ($c[0][$k].at | fromdateiso8601)) catch null) as $age
+        | . + {key: $k, fresh: ($age != null and $age >= 0 and $age < $ttl)})' <<<"$1") || return 1
+  fetched=$(PERM_NOW="$3" parallel_map fetch_perm "$(jq -c '[.[] | select(.fresh | not) | {repo, login}]' <<<"$todo")") || return $?
+  # shellcheck disable=SC2016 # $c, $f are jq variables
+  jq -c --slurpfile c <(printf '%s' "$2") --slurpfile f <(printf '%s' "$fetched") '
+    ([.[] | select(.fresh) | .key] | map({key: ., value: $c[0][.]}) | from_entries)
+    + ($f[0] | map({key, value: {permission, at}}) | from_entries)' <<<"$todo"
+}
+
+# fetch_base <item-json>: read the check results of a base branch. The item is
+# {repo, base}. Print {key, checks}; key is the lowercased repo, "@" and the
+# base, checks maps each name to a bucket like checks_of does. A check run wins
+# over a status context of the same name. A rate limit returns 3. Any other
+# failure gives an empty map.
+fetch_base() {
+  local repo base runs statuses rc=0
+  repo=$(jq -r .repo <<<"$1") || return 1
+  base=$(jq -r .base <<<"$1") || return 1
+  runs=$(run_gh api "repos/$repo/commits/$base/check-runs?per_page=100" 2>/dev/null) || rc=$?
+  if ((rc == EX_RATE_LIMIT)); then
+    echo "rate limited: base checks for $repo@$base" >&2
+    return "$EX_RATE_LIMIT"
+  fi
+  ((rc == 0)) || runs='{}'
+  rc=0
+  statuses=$(run_gh api "repos/$repo/commits/$base/status" 2>/dev/null) || rc=$?
+  if ((rc == EX_RATE_LIMIT)); then
+    echo "rate limited: base status for $repo@$base" >&2
+    return "$EX_RATE_LIMIT"
+  fi
+  ((rc == 0)) || statuses='{}'
+  # A body that is not a JSON object counts as empty.
+  jq -e 'type == "object"' <<<"$runs" >/dev/null 2>&1 || runs='{}'
+  jq -e 'type == "object"' <<<"$statuses" >/dev/null 2>&1 || statuses='{}'
+  # shellcheck disable=SC2016 # all $names are jq variables
+  jq -cn --arg repo "$repo" --arg base "$base" \
+    --slurpfile runs_f <(printf '%s' "$runs") --slurpfile st_f <(printf '%s' "$statuses") '
+    $runs_f[0] as $runs | $st_f[0] as $st |
+    def run_bucket:
+      if .status != "completed" then "pending"
+      elif .conclusion == "success" then "pass"
+      elif .conclusion == "skipped" or .conclusion == "neutral" then "skipping"
+      elif (.conclusion | IN("failure", "timed_out", "action_required")) then "fail"
+      elif .conclusion == "cancelled" then "cancel"
+      else "pending" end;
+    def ctx_bucket:
+      if .state == "success" then "pass"
+      elif .state == "failure" or .state == "error" then "fail"
+      else "pending" end;
+    {key: (($repo | ascii_downcase) + "@" + $base),
+     checks: (([($st.statuses? // [])[] | {key: .context, value: ctx_bucket}] | from_entries)
+       + ([($runs.check_runs? // [])[] | {key: .name, value: run_bucket}] | from_entries))}' ||
+    return 1
+}
+
+# bases_all <details-json>: print the map {"<repo>@<base>": {name: bucket}}
+# for the base branches of my PRs that have a required check failing or
+# cancelled. Other PRs cost no calls. A rate limit returns 3.
+bases_all() {
+  local todo fetched
+  # shellcheck disable=SC2016 # jq program
+  todo=$(jq -c '
+    [.[] | select(.author == $login and .facts.bs == true and .facts.base_ref != null)
+      | select([.facts.checks.items[]? | select(.bucket == "fail" or .bucket == "cancel")] | length > 0)
+      | {repo, base: .facts.base_ref}]
+    | unique_by((.repo | ascii_downcase) + "@" + .base)' --arg login "$LOGIN" <<<"$1") || return 1
+  fetched=$(parallel_map fetch_base "$todo") || return $?
+  jq -c 'map({key, value: .checks}) | from_entries' <<<"$fetched"
+}
+
+# jq helper for classifying comment authors by push access (used with babysit):
+# a bot, or a login whose cached permission is admin, maintain or write.
+# shellcheck disable=SC2016,SC2034 # jq program; $names are jq variables
+TRUSTED_JQ='
+def trusted($perms; $repo):
+  .who as $w
+  | (($w | endswith("[bot]"))
+     or (["admin", "maintain", "write"]
+         | index($perms[($repo | ascii_downcase) + "/" + $w].permission // "none") != null));
+'
 
 # fetch_closed <closed-row-json>: print the state, closedAt and merger of one
 # closed search hit.
@@ -364,25 +499,30 @@ closed_details() {
 # Fields read for every PR. Comments, reviews and commits keep their newest
 # 100, files and review threads their first 100.
 PR_FIELDS='headRefOid
-comments(last: 100) { nodes { author { login } authorAssociation createdAt body } }
-reviews(last: 100) { nodes { author { login } authorAssociation submittedAt state body } }
+comments(last: 100) { nodes { author { login __typename } databaseId url authorAssociation createdAt body } }
+reviews(last: 100) { nodes { author { login __typename } databaseId url authorAssociation submittedAt state body } }
 commits(last: 100) { nodes { commit { committedDate authors(first: 10) { nodes { user { login } } } } } }
 files(first: 100) { nodes { path } }
-reviewThreads(first: 100) { nodes { isResolved comments(first: 100) { nodes { author { login } authorAssociation createdAt } } } }'
+reviewThreads(first: 100) { nodes { isResolved comments(first: 100) { nodes { databaseId url author { login __typename } authorAssociation createdAt } } } }'
+
+# Merge facts read for my own PRs in babysit mode.
+BABYSIT_FIELDS='mergeable mergeStateStatus reviewDecision baseRefName headRefName headRepository { nameWithOwner }'
 
 # pr_batch_query <batch-json>: print one GraphQL query reading every PR of the
 # batch, aliased p0, p1, ... Owner, name and number travel as variables. Only
-# PRs that can be draft candidates (drafty) read the head's required checks.
+# PRs that can be draft candidates (drafty) or are mine in babysit mode (bs)
+# read the head's required checks; bs PRs also read the merge facts.
 pr_batch_query() {
   # shellcheck disable=SC2016 # $fields is a jq variable; $o0 and the like are GraphQL variables
-  jq -r --arg fields "$PR_FIELDS" '
+  jq -r --arg fields "$PR_FIELDS" --arg bsfields "$BABYSIT_FIELDS" '
     "query reassessBatch("
     + (to_entries | map("$o\(.key): String!, $r\(.key): String!, $n\(.key): Int!") | join(", "))
     + ") {\n"
     + (to_entries | map(
         "p\(.key): repository(owner: $o\(.key), name: $r\(.key)) { pullRequest(number: $n\(.key)) {\n"
         + $fields + "\n"
-        + (if .value.drafty then
+        + (if .value.bs then $bsfields + "\n" else "" end)
+        + (if .value.drafty or .value.bs then
              "head: commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { "
              + "pageInfo { hasNextPage } nodes { __typename "
              + "... on CheckRun { name status conclusion isRequired(pullRequestNumber: $n\(.key)) } "
@@ -416,14 +556,30 @@ def checks_of:
                     else "pending" end)}]}
       end
   end;
-def facts:
+# GraphQL gives a bot login without the "[bot]" suffix that REST and the trust
+# rule use. In babysit mode, add it back for any Bot actor.
+def bot_login($bs):
+  if $bs and (.author.__typename // "") == "Bot" and (.author.login | type) == "string"
+     and (.author.login | endswith("[bot]") | not)
+  then .author.login += "[bot]" else . end;
+def facts($bs):
   if . == null then error("pull request not found") else . end
   | {head_sha: .headRefOid,
-     comments: [.comments.nodes[]?], reviews: [.reviews.nodes[]?],
+     comments: [.comments.nodes[]? | bot_login($bs)], reviews: [.reviews.nodes[]? | bot_login($bs)],
      commits: [.commits.nodes[]? | .commit
                | {committedDate, authors: [.authors.nodes[]? | {login: .user.login}]}],
-     files: [.files.nodes[]?.path], threads: [.reviewThreads.nodes[]?],
-     checks: checks_of, awaiting: []};
+     files: [.files.nodes[]?.path],
+     threads: [.reviewThreads.nodes[]?
+               | if $bs and (.comments.nodes | type) == "array"
+                 then .comments.nodes |= map(bot_login($bs)) else . end],
+     checks: checks_of, awaiting: [],
+     bs: $bs,
+     mergeable: (if $bs then .mergeable else null end),
+     merge_state: (if $bs then .mergeStateStatus else null end),
+     review_decision: (if $bs then .reviewDecision else null end),
+     base_ref: (if $bs then .baseRefName else null end),
+     head_ref: (if $bs then .headRefName else null end),
+     head_repo: (if $bs then .headRepository.nameWithOwner else null end)};
 '
 
 # fetch_pr_batch <batch-json>: read every PR of the batch in one GraphQL call
@@ -438,7 +594,8 @@ fetch_pr_batch() {
   done < <(jq -r '.[] | [.repo, (.number | tostring)] | @tsv' <<<"$batch")
   out=$(run_gh api graphql -f query="$query" "${args[@]}") || return $?
   # shellcheck disable=SC2016 # $n is a jq variable
-  jq -c --argjson n "$i" "$FACTS_JQ"'[range($n) as $k | .data["p\($k)"].pullRequest | facts]' \
+  jq -c --argjson n "$i" --argjson bs "$(jq -c '[.[].bs // false]' <<<"$batch")" \
+    "$FACTS_JQ"'[range($n) as $k | .data["p\($k)"].pullRequest | facts($bs[$k])]' \
     <<<"$out" || return "$EX_GENERIC"
 }
 
@@ -475,7 +632,7 @@ fetch_awaiting() {
 }
 
 # fetch_details <misses-json>: print the facts of each PR in misses, in order.
-# Misses are {repo, number, drafty, theirs}. Batches run in parallel; then
+# Misses are {repo, number, drafty, theirs, bs}. Batches run in parallel; then
 # paged checks fall back to gh pr checks, and other people's PRs look up CI
 # runs waiting for approval, in parallel.
 fetch_details() {
@@ -509,23 +666,29 @@ detail_all() {
   local planned misses fetched
   # shellcheck disable=SC2016 # all $names are jq variables
   planned=$(jq -c --slurpfile cache <(printf '%s' "$2") --arg now "$3" --arg login "$LOGIN" \
-    --argjson ttl "$CHECKS_TTL" '
+    --argjson ttl "$CHECKS_TTL" --argjson bs "$((BABYSIT))" --argjson bsttl "$BABYSIT_TTL" '
     ($cache[0].prs // {}) as $c
     | map(((.repo | ascii_downcase) + "#" + (.number | tostring)) as $k
         | (.author != $login) as $theirs
+        | (($theirs | not) and $bs == 1) as $wantbs
         | $c[$k] as $e
         | (try (($now | fromdateiso8601) - ($e.fetched_at | fromdateiso8601)) catch null) as $age
         | . + {theirs: $theirs, drafty: ($theirs and (.isDraft | not)),
+               bs: $wantbs,
                hit: (if $e != null and $e.updatedAt == .updatedAt and $e.isDraft == .isDraft
                         and ($e.facts | type) == "object"
+                        and (($wantbs | not)
+                             or ($e.facts.bs == true and $e.facts.mergeable != "UNKNOWN"
+                                 and (any($e.facts.checks.items[]?; .bucket == "pending") | not)
+                                 and ($age != null and $age >= 0 and $age < $bsttl)))
                         and (($theirs | not) or ($age != null and $age >= 0 and $age < $ttl))
                      then $e else null end)})' <<<"$1") || return 1
-  misses=$(jq -c '[.[] | select(.hit == null) | {repo, number, drafty, theirs}]' <<<"$planned")
+  misses=$(jq -c '[.[] | select(.hit == null) | {repo, number, drafty, theirs, bs}]' <<<"$planned")
   fetched=$(fetch_details "$misses") || return $?
   # shellcheck disable=SC2016 # $f, $now are jq variables
   jq -c --slurpfile f <(printf '%s' "$fetched") --arg now "$3" '
     [foreach .[] as $p (-1; if $p.hit == null then . + 1 else . end;
-       ($p | del(.hit, .theirs, .drafty))
+       ($p | del(.hit, .theirs, .drafty, .bs))
        + (if $p.hit != null then {facts: $p.hit.facts, fetched_at: $p.hit.fetched_at}
           else {facts: $f[0][.], fetched_at: $now} end))]' <<<"$planned"
 }
@@ -659,6 +822,165 @@ classify_all() {
     | sort_by(.updatedAt) | reverse | sort_by(rank)' <<<"$1"
 }
 
+# Summarize a babysit row's blockers, each {name, attempts, capped}, as its
+# status. A capped blocker needs me whatever its name.
+# shellcheck disable=SC2016 # jq program
+BS_STATUS_JQ='
+def bs_status:
+  [.blockers[]? | select(.capped | not) | .name] as $live
+  | if any($live[]; IN("conflict", "behind", "comments", "ci_failing")) then "needs_work"
+    elif any(.blockers[]?; .capped) or any($live[]; IN("ci_failing_on_main", "untrusted_comments"))
+    then "blocked"
+    elif any($live[]; . == "ci_pending") then "waiting_on_ci"
+    elif any($live[]; . == "awaiting_review") then "waiting_on_review"
+    else "ready" end;
+'
+
+# Turn one of my PRs (with babysit facts) into its babysit row. Needs
+# CLASSIFY_JQ, TRUSTED_JQ and BS_STATUS_JQ before it.
+# shellcheck disable=SC2016 # jq program; $names are jq variables
+BABYSIT_JQ='
+def babysit($perms; $bases; $memo):
+  . as $pr
+  | $pr.facts as $f
+  | (classify | .raw.my_last_activity // "") as $my_at
+  | [
+      ($f.comments[]? | {who: (.author.login // "ghost"), at: .createdAt, id: .databaseId, url,
+                         kind: "comment", trivial: false, resolved: false}),
+      ($f.reviews[]? | select(.state != "PENDING")
+        | {who: (.author.login // "ghost"), at: .submittedAt, id: .databaseId, url, kind: "review",
+           state,
+           trivial: (.state == "COMMENTED" and ((.body // "") == "")), resolved: false}),
+      ($f.threads[]? | .isResolved as $res
+        | (([.comments.nodes[]?] | max_by(.createdAt // "") | .author.login?) == $login) as $answered
+        | .comments.nodes[]?
+        | {who: (.author.login // "ghost"), at: .createdAt, id: .databaseId, url,
+           kind: "inline", trivial: false, resolved: ($res // false), answered: $answered})
+    ]
+  | map(select(.who != $login) | . + {trusted: trusted($perms; $pr.repo)}) as $all
+  # Feedback, as bucket A counts it: not trivial, not in a resolved thread, and
+  # from a bot only inline. An approval is never feedback. Live means newer
+  # than my last activity, or in an unresolved thread whose newest comment is
+  # not mine (a thread I answered last waits on the reviewer).
+  | [$all[] | select((.trivial | not) and (.resolved | not) and .state != "APPROVED"
+                     and ((.who | isbot | not) or .kind == "inline"))
+     | . + {live: ((.kind == "inline" and (.answered | not)) or (.at != null and .at > $my_at))}] as $ev
+  | (($pr.repo | ascii_downcase) + "#" + ($pr.number | tostring) + "/babysit") as $mk
+  | (($memo[$mk] | objects | .pinged) // [] | if type == "array" then map(tostring) else [] end) as $pinged
+  | any($ev[]; .trusted and .live) as $comments
+  | ([$ev[] | select((.trusted | not) and .live and ((.id | tostring) | IN($pinged[]) | not))]
+     | unique_by(.id) | map({id, who, url})) as $untrusted
+  | [$f.checks.items[]?] as $items
+  | ($bases[($pr.repo | ascii_downcase) + "@" + ($f.base_ref // "")] // {}) as $base
+  | [$items[] | select(.bucket == "fail" or .bucket == "cancel")
+     | {name, on_base: ($base[.name] // null)}] as $failed
+  | ([$failed[] | select(.on_base != "fail" and .on_base != "pending") | .name] | unique) as $ci_failing
+  | any($failed[]; .on_base == "fail") as $on_main
+  | (any($failed[]; .on_base == "pending") or any($items[]; .bucket == "pending")) as $pending
+  | (($f.review_decision | IN("REVIEW_REQUIRED", "CHANGES_REQUESTED")) and ($comments | not)) as $awaiting
+  | [
+      (if $f.mergeable == "CONFLICTING" then "conflict" else empty end),
+      (if $f.merge_state == "BEHIND" then "behind" else empty end),
+      (if $comments then "comments" else empty end),
+      (if ($untrusted | length) > 0 then "untrusted_comments" else empty end),
+      (if ($ci_failing | length) > 0 then "ci_failing" else empty end),
+      (if $on_main then "ci_failing_on_main" else empty end),
+      # GitHub has not computed mergeability yet: check again soon.
+      (if $pending or $f.mergeable == "UNKNOWN" then "ci_pending" else empty end),
+      (if $awaiting then "awaiting_review" else empty end)
+    ] as $names
+  | {
+      repo: $pr.repo, number: $pr.number, title: $pr.title, isDraft: $pr.isDraft,
+      updatedAt: $pr.updatedAt, head_sha: ($f.head_sha // null), head_ref: $f.head_ref,
+      head_repo: $f.head_repo, base_ref: $f.base_ref, mergeable: ($f.mergeable // null), status: null,
+      blockers: [$names[] | {name: ., attempts: 0, capped: false}],
+      failing_checks: $ci_failing, untrusted: $untrusted,
+      trusted: ([$all[] | select(.trusted) | .who] | unique),
+      in_progress: false, auto: false, reasons: []
+    }
+  | .status = bs_status;
+'
+
+# babysit_all <details-json> <now> <perms-json> <bases-json> <memo-json>:
+# print a babysit row for each of my PRs, newest updatedAt first. A draft is
+# kept only with feedback or a failing required check.
+babysit_all() {
+  # shellcheck disable=SC2016 # all $names are jq variables
+  jq -c --arg login "$LOGIN" --arg now "$2" --arg risk_re "$CI_RISK_RE" \
+    --slurpfile perms <(printf '%s' "$3") --slurpfile bases <(printf '%s' "$4") \
+    --slurpfile memo <(printf '%s' "$5") \
+    "$CLASSIFY_JQ$TRUSTED_JQ$BS_STATUS_JQ$BABYSIT_JQ"'
+    ($memo[0] | with_entries(.key |= ascii_downcase)) as $m
+    | [.[] | select(.author == $login and .facts.bs == true)
+       | babysit($perms[0]; $bases[0]; $m)
+       | select((.isDraft | not) or any(.blockers[];
+           .name | IN("comments", "untrusted_comments", "ci_failing", "ci_failing_on_main")))]
+    | sort_by(.updatedAt) | reverse' <<<"$1" || return 1
+}
+
+# A blocker attempted this many times needs me. An attempt recorded less than
+# BS_IN_PROGRESS seconds ago is still running.
+BS_ATTEMPT_CAP=3
+BS_IN_PROGRESS=1800
+
+# babysit_memo <rows-json> <memo-json> <now>: fill each blocker's attempts and
+# capped from the PR's babysit memo entry, recompute status, and set
+# in_progress and rerun_done. A blocker absent from a row has its count dropped
+# from the memo. Prints {rows, memo, changed}; changed says the memo needs
+# writing.
+babysit_memo() {
+  # shellcheck disable=SC2016 # all $names are jq variables
+  jq -c --slurpfile rows <(printf '%s' "$1") --arg now "$3" \
+    --argjson cap "$BS_ATTEMPT_CAP" --argjson busy "$BS_IN_PROGRESS" "$BS_STATUS_JQ"'
+    . as $memo
+    | ($memo | with_entries(.key |= ascii_downcase)) as $m
+    | ($now | fromdateiso8601) as $t
+    | reduce $rows[0][] as $r ({rows: [], memo: $memo, changed: false};
+        (($r.repo | ascii_downcase) + "#" + ($r.number | tostring) + "/babysit") as $k
+        | ($m[$k] | if type == "object" then . else null end) as $e
+        | (($e.attempts | objects) // {}) as $a
+        | [$r.blockers[]?.name] as $names
+        | ((try ($t - ($e.in_progress_at | fromdateiso8601)) catch null) as $age
+           | $age != null and $age >= 0 and $age < $busy) as $busy_now
+        # A count resets only once its blocker is resolved, not merely unseen:
+        # never while an attempt runs, ci_failing not while CI is pending, and
+        # conflict or behind not while GitHub has not computed mergeability.
+        | (if $busy_now then $a
+           else $a | with_entries(select(((.value | numbers) // 0) > 0
+             and (.key as $b | ($b | IN($names[]))
+                  or ($b == "ci_failing" and ("ci_pending" | IN($names[])))
+                  or (($b | IN("conflict", "behind")) and $r.mergeable == "UNKNOWN"))))
+           end) as $kept
+        | .rows += [$r
+            | .blockers |= map((($a[.name] | numbers) // 0) as $n | .attempts = $n | .capped = ($n >= $cap))
+            | .status = bs_status
+            | .in_progress = $busy_now
+            | .rerun_done = (($e.rerun_head // null) as $h | $h != null and $h == $r.head_sha)]
+        | if $e != null and $kept != $a then
+            .memo |= (with_entries(select((.key | ascii_downcase) != $k))
+                      | .[$k] = ($e + {attempts: $kept, at: $now}))
+            | .changed = true
+          else . end)
+    | {rows, memo, changed}' <<<"$2" || return 1
+}
+
+# babysit_auto <rows-json> <max-auto>: set auto on the first max-auto rows
+# that need work, are not in progress, and have a clone and a head remote to
+# work from. The other rows that need work and are not in progress, but could
+# run, count in deferred. Rows with no clone or no head remote are never auto
+# and never deferred. Prints {rows, deferred}.
+babysit_auto() {
+  # shellcheck disable=SC2016 # $max is a jq variable
+  jq -c --argjson max "$2" '
+    reduce range(0; length) as $i ({rows: ., n: 0, deferred: 0};
+      .rows[$i] as $p
+      | ($p.status == "needs_work" and ($p.in_progress | not)
+         and $p.clone_path != null and $p.head_remote != null) as $eligible
+      | if $eligible and .n < $max then .rows[$i].auto = true | .n += 1
+        else .rows[$i].auto = false | (if $eligible then .deferred += 1 else . end) end)
+    | {rows, deferred}' <<<"$1" || return 1
+}
+
 AUTO_ACTIONS='["review", "comments"]'
 RECORD_ACTIONS='["review", "comments", "ci"]'
 # Paths that run as CI or build code, or change what CI trusts. A PR touching
@@ -700,16 +1022,41 @@ apply_memo() {
     | {prs, deferred}' <<<"$1"
 }
 
+# save_memo <state> <memo-json> <now>: drop entries older than 30 days and
+# write the memo atomically, through a temp file and mv.
+# There is no lock: a --record landing between a scan's memo read and its mv
+# is lost. Only overlapping babysit ticks can hit that window.
+save_memo() {
+  local state="$1" tmp
+  mkdir -p "$(dirname "$state")" || return "$EX_GENERIC"
+  tmp=$(mktemp "$state.XXXXXX") || return "$EX_GENERIC"
+  # shellcheck disable=SC2016 # $now is a jq variable
+  jq --arg now "$3" '
+    with_entries(select((($now | fromdateiso8601) - (.value.at | fromdateiso8601)) < 2592000))' \
+    <<<"$2" >"$tmp" || {
+      rm -f "$tmp"
+      return "$EX_GENERIC"
+    }
+  mv "$tmp" "$state"
+}
+
+# Babysit --record actions. Each updates the PR's one babysit entry, at
+# "<repo lowercased>#<n>/babysit", and keeps the rest of it.
+BS_RECORD_RE='^(babysit:(conflict|behind|comments|ci_failing)|babysit-done|rerun|pinged:[A-Za-z0-9_-]+)$'
+BS_PINGED_KEEP=200
+
 # record_action <state> <owner/repo#n> <action> <head-sha> <now>: store one
 # action in the memo and drop entries older than 30 days.
 record_action() {
-  local state="$1" key="$2" action="$3" sha="$4" now="$5" memo tmp
+  local state="$1" key="$2" action="$3" sha="$4" now="$5" memo
   if [[ ! "$key" =~ ^[^/#[:space:]]+/[^/#[:space:]]+#[0-9]+$ ]]; then
     echo "--record expects OWNER/REPO#N, got: $key" >&2
     return "$EX_GENERIC"
   fi
-  if ! jq -e --arg a "$action" 'index($a) != null' >/dev/null <<<"$RECORD_ACTIONS"; then
-    echo "--record action must be review, comments, or ci, got: $action" >&2
+  if ! jq -e --arg a "$action" 'index($a) != null' >/dev/null <<<"$RECORD_ACTIONS" &&
+    [[ ! "$action" =~ $BS_RECORD_RE ]]; then
+    echo "--record action must be review, comments, ci, babysit:<conflict|behind|comments|ci_failing>," \
+      "babysit-done, rerun, or pinged:<token>, got: $action" >&2
     return "$EX_GENERIC"
   fi
   if [[ ! "$sha" =~ ^[0-9A-Za-z]+$ ]]; then
@@ -717,17 +1064,35 @@ record_action() {
     return "$EX_GENERIC"
   fi
   memo=$(load_memo "$state") || return $?
-  [[ "$action" == "ci" ]] && key="$key/ci"
-  mkdir -p "$(dirname "$state")"
-  tmp=$(mktemp "$state.XXXXXX")
-  # shellcheck disable=SC2016 # $k, $a, $h, $now are jq variables
-  jq --arg k "$key" --arg a "$action" --arg h "$sha" --arg now "$now" '
-    with_entries(select((($now | fromdateiso8601) - (.value.at | fromdateiso8601)) < 2592000))
-    | .[$k] = {action: $a, head_sha: $h, at: $now}' <<<"$memo" >"$tmp" || {
-    rm -f "$tmp"
-    return "$EX_GENERIC"
-  }
-  mv "$tmp" "$state"
+  if [[ "$action" =~ $BS_RECORD_RE ]]; then
+    key="$(tr '[:upper:]' '[:lower:]' <<<"$key")/babysit"
+    # shellcheck disable=SC2016 # all $names are jq variables
+    memo=$(jq -c --arg k "$key" --arg a "$action" --arg h "$sha" --arg now "$now" \
+      --argjson keep "$BS_PINGED_KEEP" '
+      ([to_entries[] | select((.key | ascii_downcase) == $k) | .value | objects] | last // {}) as $o
+      | {attempts: (($o.attempts | objects) // {}),
+         in_progress_at: ($o.in_progress_at // null),
+         rerun_head: ($o.rerun_head // null),
+         pinged: (($o.pinged | arrays) // [] | map(tostring))} as $e
+      | ($e
+         | if ($a | startswith("babysit:")) then ($a | ltrimstr("babysit:")) as $b
+             | .attempts[$b] = (((.attempts[$b] | numbers) // 0) + 1) | .in_progress_at = $now
+           elif $a == "babysit-done" then .in_progress_at = null
+           elif $a == "rerun" then .rerun_head = $h
+           else ($a | ltrimstr("pinged:")) as $tok
+             | .pinged = (if (.pinged | index([$tok])) != null then .pinged
+                          else (.pinged + [$tok])[-$keep:] end)
+           end
+         | .at = $now) as $new
+      | with_entries(select((.key | ascii_downcase) != $k)) | .[$k] = $new' <<<"$memo") ||
+      return "$EX_GENERIC"
+  else
+    [[ "$action" == "ci" ]] && key="$key/ci"
+    # shellcheck disable=SC2016 # $k, $a, $h, $now are jq variables
+    memo=$(jq -c --arg k "$key" --arg a "$action" --arg h "$sha" --arg now "$now" '
+      .[$k] = {action: $a, head_sha: $h, at: $now}' <<<"$memo") || return "$EX_GENERIC"
+  fi
+  save_memo "$state" "$memo" "$now"
 }
 
 # remote_for <path> <owner/name>: print a remote whose URL points at the repo.
@@ -788,7 +1153,7 @@ sync_repo() {
     sync_row "$repo" skipped "not on default branch" "$path"
     return 0
   fi
-  if [[ -n "$(git -C "$path" status --porcelain)" ]]; then
+  if [[ -n "$(git -C "$path" --no-optional-locks status --porcelain)" ]]; then
     sync_row "$repo" skipped "dirty tree" "$path"
     return 0
   fi
@@ -832,9 +1197,49 @@ sync_all() {
   printf '%s\n' "$rows"
 }
 
+# babysit_remotes <rows-json> <syncs-json>: add clone_path, remote, and
+# head_remote to each babysit row. remote names the clone's remote for the base
+# repo; head_remote the one for the head repo (remote itself for a same-repo
+# head). Each is null when the clone or a matching remote is missing.
+babysit_remotes() {
+  local rows="$1" syncs="$2" i n line path repo head remote hremote
+  n=$(jq 'length' <<<"$rows") || return 1
+  for ((i = 0; i < n; i++)); do
+    # shellcheck disable=SC2016 # $s, $i are jq variables
+    line=$(jq -r --argjson i "$i" --argjson s "$syncs" '
+      .[$i] as $r
+      | [$r.repo, ($r.head_repo // ""),
+         ([$s[] | select((.repo | ascii_downcase) == ($r.repo | ascii_downcase)) | .clone_path][0] // "")]
+      | map(if . == "" then "-" else . end) | @tsv' <<<"$rows") || return 1
+    IFS=$'\t' read -r repo head path <<<"$line"
+    remote="" hremote=""
+    [[ "$head" == "-" ]] && head=""
+    if [[ "$path" == "-" ]]; then
+      path=""
+    else
+      remote=$(remote_for "$path" "$repo") || remote=""
+      if [[ -z "$head" ]]; then
+        hremote=""
+      elif [[ "$(tr '[:upper:]' '[:lower:]' <<<"$head")" == "$(tr '[:upper:]' '[:lower:]' <<<"$repo")" ]]; then
+        hremote="$remote"
+      else
+        hremote=$(remote_for "$path" "$head") || hremote=""
+      fi
+    fi
+    # shellcheck disable=SC2016 # $i, $p, $r, $h are jq variables
+    rows=$(jq -c --argjson i "$i" --arg p "$path" --arg r "$remote" --arg h "$hremote" '
+      .[$i] += {clone_path: (if $p == "" then null else $p end),
+                remote: (if $r == "" then null else $r end),
+                head_remote: (if $h == "" then null else $h end)}' <<<"$rows") || return 1
+  done
+  printf '%s\n' "$rows"
+}
+
+BABYSIT=0
+
 main() {
   local repo="" config="" dump_config=0 dump_queries=0 cfg queries found now prs syncs top
-  local window="3d" window_secs since closed memo applied max_auto=5 cache details
+  local window="3d" window_secs since closed memo applied max_auto="" cache details perms bases bm ba
   local state="${XDG_STATE_HOME:-$HOME/.local/state}/jmeridth-skills/reassess-acted.json"
   local cache_path="${XDG_STATE_HOME:-$HOME/.local/state}/jmeridth-skills/reassess-cache.json"
   local -a record=()
@@ -873,6 +1278,7 @@ main() {
         record=("$2" "$3" "$4")
         shift 3
         ;;
+      --babysit) BABYSIT=1 ;;
       --dump-config) dump_config=1 ;;
       --dump-queries) dump_queries=1 ;;
       -*)
@@ -896,6 +1302,7 @@ main() {
     return "$EX_GENERIC"
   fi
 
+  [[ -n "$max_auto" ]] || max_auto=$((BABYSIT ? 3 : 5))
   if [[ ! "$max_auto" =~ ^[0-9]+$ ]]; then
     echo "--max-auto expects a whole number, got: $max_auto" >&2
     return "$EX_GENERIC"
@@ -927,7 +1334,8 @@ main() {
 
   require_auth
   LOGIN=$(run_gh api user --jq .login)
-  queries=$(build_queries "$cfg" "$LOGIN" "$([[ -n "$repo" ]] && echo true || echo false)" "$since")
+  queries=$(build_queries "$cfg" "$LOGIN" "$([[ -n "$repo" ]] && echo true || echo false)" "$since" \
+    "$([[ "$BABYSIT" == 1 ]] && echo true || echo false)")
   if ((dump_queries)); then
     printf '%s\n' "$queries"
     return 0
@@ -939,7 +1347,33 @@ main() {
   found=$(discover "$cfg" "$queries")
   closed=$(closed_details "$(jq -c .closed <<<"$found")" "$(jq -c .closed <<<"$cache")")
   details=$(detail_all "$(jq -c .prs <<<"$found")" "$cache" "$now")
-  save_cache "$cache_path" "$details" "$closed"
+  perms=$(jq -c .perms <<<"$cache")
+  ((BABYSIT)) && { perms=$(perms_all "$details" "$perms" "$now") || exit $?; }
+  save_cache "$cache_path" "$details" "$closed" "$perms"
+  if ((BABYSIT)); then
+    bases=$(bases_all "$details") || exit $?
+    prs=$(babysit_all "$details" "$now" "$perms" "$bases" "$memo") || exit $?
+    # Read the memo again: a babysit subagent may have recorded an attempt
+    # while this scan ran, and the write below must not drop it.
+    memo=$(load_memo "$state") || exit $?
+    bm=$(babysit_memo "$prs" "$memo" "$now") || exit $?
+    prs=$(jq -c .rows <<<"$bm")
+    syncs=$(sync_all "$cfg" "$prs") || exit $?
+    prs=$(babysit_remotes "$prs" "$syncs") || exit $?
+    ba=$(babysit_auto "$prs" "$((10#$max_auto))") || exit $?
+    prs=$(jq -c .rows <<<"$ba")
+    if [[ "$(jq -r .changed <<<"$bm")" == true ]]; then
+      save_memo "$state" "$(jq -c .memo <<<"$bm")" "$now" ||
+        echo "warning: could not write memo: $state" >&2
+    fi
+    # shellcheck disable=SC2016 # $closed, $bases, $prs are jq variables
+    jq -c --slurpfile closed <(printf '%s' "$closed") --slurpfile bases <(printf '%s' "$bases") \
+      --slurpfile prs <(printf '%s' "$prs") --slurpfile syncs <(printf '%s' "$syncs") \
+      --argjson deferred "$(jq .deferred <<<"$ba")" \
+      '{mode: "babysit", prs: $prs[0], closed: $closed[0], sync: $syncs[0], truncated: .truncated,
+        deferred: $deferred, bases: $bases[0]}' <<<"$found"
+    return 0
+  fi
   prs=$(classify_all "$details" "$now")
   applied=$(apply_memo "$prs" "$memo" "$((10#$max_auto))")
   prs=$(jq -c .prs <<<"$applied")

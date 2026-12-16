@@ -66,3 +66,16 @@ threads() {
     >"$GH_STUB_DIR/api_graphql__number_$1.json"
 }
 checks() { fixture "pr_checks__$1" "$2"; }
+# bsview <n> <extras-json>: merge keys into pr_view__<n>.json, e.g. mergeable
+# or mergeStateStatus, which the stub passes through for babysit queries.
+bsview() {
+  local f="$GH_STUB_DIR/pr_view__$1.json"
+  jq -c --argjson x "$2" '. + $x' "$f" >"$f.tmp"
+  mv "$f.tmp" "$f"
+}
+# base_checks <repo-slug> <base> <check-runs-json> <statuses-json>: the stub's
+# answers for the base branch check-runs and status lookups.
+base_checks() {
+  printf '%s\n' "$3" >"$GH_STUB_DIR/api_repos_$1_commits_$2_check_runs_per_page_100.json"
+  printf '%s\n' "$4" >"$GH_STUB_DIR/api_repos_$1_commits_$2_status.json"
+}

@@ -76,7 +76,9 @@ if [[ "${1:-}" == "api" && "${2:-}" == "graphql" && "$*" == *"query reassessBatc
           authors: {nodes: [.authors[]? | {user: {login}}]}}}]},
         files: {nodes: ($v.files // [])},
         reviewThreads: $t
-      } + (if $c == null then {} else {head: $c} end))}' <<<"$nodes")
+      } + ($v | with_entries(select(.key as $k
+          | ["mergeable", "mergeStateStatus", "reviewDecision", "baseRefName", "headRefName", "headRepository"]
+          | index($k)))) + (if $c == null then {} else {head: $c} end))}' <<<"$nodes")
   done
   jq -c '{data: .}' <<<"$nodes"
   exit 0
