@@ -51,6 +51,17 @@ field() {
   jq -r ".$1" <<<"$output"
 }
 
+# git_shim <sh-line>: put a git wrapper first on PATH that runs the line, then
+# the real git.
+git_shim() {
+  local real
+  real=$(command -v git)
+  mkdir -p "$BATS_TEST_TMPDIR/gitbin"
+  printf '#!/bin/sh\n%s\nexec "%s" "$@"\n' "$1" "$real" >"$BATS_TEST_TMPDIR/gitbin/git"
+  chmod +x "$BATS_TEST_TMPDIR/gitbin/git"
+  PATH="$BATS_TEST_TMPDIR/gitbin:$PATH"
+}
+
 @test "prepare creates a detached worktree at the remote head" {
   prepare
   [ "$status" -eq 0 ]
@@ -221,6 +232,91 @@ field() {
   [ "$(git -C "$WT" rev-parse HEAD)" = "$(git -C "$SEED" rev-parse feat)" ]
 }
 
+@test "prepare is busy when my checkout of the branch is mid-rebase" {
+  git -C "$CLONE" checkout -q feat
+  # An exec step that fails stops the rebase with a clean, detached tree.
+  run git -C "$CLONE" rebase -q --force-rebase --exec false main
+  [ "$status" -ne 0 ]
+  git -C "$CLONE" worktree list --porcelain | grep -qx detached
+  prepare
+  [ "$status" -eq 0 ]
+  [ "$(field status)" = "busy" ]
+  [ "$(field checkout)" = "$CLONE_REAL" ]
+  [ "$(field reason)" = "checkout has a rebase in progress" ]
+  [ ! -e "$WT" ]
+}
+
+@test "prepare is busy when my checkout of the branch is mid-bisect" {
+  git -C "$CLONE" checkout -q feat
+  git -C "$CLONE" bisect start feat main >/dev/null
+  prepare
+  [ "$(field status)" = "busy" ]
+  [ "$(field checkout)" = "$CLONE_REAL" ]
+  [ "$(field reason)" = "checkout has a bisect in progress" ]
+}
+
+@test "prepare keeps a deleted worktree that held unpushed commits" {
+  prepare
+  echo babysat >>"$WT/f"
+  git -C "$WT" commit -q -am babysat
+  sha=$(git -C "$WT" rev-parse HEAD)
+  rm -rf "$WT"
+  prepare
+  [ "$status" -eq 0 ]
+  [ "$(field status)" = "dirty_leftover" ]
+  [ "$(field reason)" = "deleted worktree has unpushed commits" ]
+  [ ! -e "$WT" ]
+  git -C "$CLONE" worktree list --porcelain | grep -qx "HEAD $sha"
+}
+
+@test "prepare re-adds a deleted worktree that held nothing unpushed" {
+  prepare
+  rm -rf "$WT"
+  prepare
+  [ "$(field status)" = "ready" ]
+  [ "$(git -C "$WT" rev-parse HEAD)" = "$(git -C "$SEED" rev-parse feat)" ]
+}
+
+@test "a rev-list failure counts as unpushed commits" {
+  prepare
+  # shellcheck disable=SC2016 # the wrapper expands $* when it runs
+  git_shim 'case " $* " in *" rev-list "*) exit 128 ;; esac'
+  prepare
+  [ "$(field status)" = "dirty_leftover" ]
+  [ "$(field reason)" = "worktree has unpushed commits" ]
+  remove
+  [ "$(field status)" = "dirty_leftover" ]
+  [ -e "$WT/f" ]
+}
+
+# force_push_feat: rewrite the tip of feat on the origin.
+force_push_feat() {
+  echo rewritten >>"$SEED/f"
+  git -C "$SEED" commit -q --amend -am rewritten
+  git -C "$SEED" push -q -f origin feat
+}
+
+@test "after a force-push a clean leftover worktree is reused" {
+  prepare
+  old=$(git -C "$WT" rev-parse HEAD)
+  force_push_feat
+  run ! git -C "$SEED" merge-base --is-ancestor "$old" feat
+  prepare
+  [ "$status" -eq 0 ]
+  [ "$(field status)" = "ready" ]
+  [ "$(git -C "$WT" rev-parse HEAD)" = "$(git -C "$SEED" rev-parse feat)" ]
+}
+
+@test "after a force-push a clean leftover worktree is removed" {
+  prepare
+  force_push_feat
+  git -C "$CLONE" fetch -q origin
+  remove
+  [ "$status" -eq 0 ]
+  [ "$(field status)" = "removed" ]
+  [ ! -e "$WT" ]
+}
+
 @test "checkout hooks do not run" {
   printf '#!/bin/sh\ntouch "%s/hook-ran"\n' "$BATS_TEST_TMPDIR" >"$CLONE/.git/hooks/post-checkout"
   chmod +x "$CLONE/.git/hooks/post-checkout"
@@ -232,13 +328,7 @@ field() {
 }
 
 @test "the fetch runs ssh in batch mode" {
-  real=$(command -v git)
-  mkdir -p "$BATS_TEST_TMPDIR/gitbin"
-  # shellcheck disable=SC2016 # the wrapper expands ${GIT_SSH_COMMAND} when it runs
-  printf '#!/bin/sh\necho "ssh=${GIT_SSH_COMMAND-unset} $*" >>"%s/git.log"\nexec "%s" "$@"\n' \
-    "$BATS_TEST_TMPDIR" "$real" >"$BATS_TEST_TMPDIR/gitbin/git"
-  chmod +x "$BATS_TEST_TMPDIR/gitbin/git"
-  PATH="$BATS_TEST_TMPDIR/gitbin:$PATH"
+  git_shim "echo \"ssh=\${GIT_SSH_COMMAND-unset} \$*\" >>\"$BATS_TEST_TMPDIR/git.log\""
   unset GIT_SSH_COMMAND
   prepare
   grep -q 'ssh=ssh -o BatchMode=yes .*fetch' "$BATS_TEST_TMPDIR/git.log"

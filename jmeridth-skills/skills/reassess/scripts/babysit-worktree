@@ -23,8 +23,8 @@ prepare fetches <head-ref> from <head-remote> and prints
   skipped         no head remote, or the fetch failed (the branch is gone)
   dirty_leftover  the worktree has uncommitted changes or unpushed commits,
                   or the path holds something else; nothing is discarded
-  busy            my own checkout of the branch is dirty or has unpushed
-                  commits; "checkout" names it
+  busy            my own checkout of the branch is dirty, has unpushed
+                  commits, or is mid-rebase or mid-bisect; "checkout" names it
   ready           the worktree sits detached at <head-remote>/<head-ref>
 
 remove deletes a clean worktree whose HEAD is on a remote and prints
@@ -92,12 +92,95 @@ is_dirty() {
   [[ -n "$changes" ]]
 }
 
-# has_commits_outside <path> <rev> <exclude...>: true when <rev> has a commit
-# not reachable from the excluded refs.
+# canon_path <path>: the physical path, resolving the longest existing prefix,
+# so a deleted worktree path still matches what git recorded for it.
+canon_path() {
+  local p="$1" suffix=""
+  while [[ ! -e "$p" && "$p" != "/" && "$p" != "." ]]; do
+    suffix="/$(basename "$p")$suffix"
+    p=$(dirname "$p")
+  done
+  printf '%s%s\n' "$(real_path "$p")" "$suffix"
+}
+
+# reflog_commits <path> <ref>: print every value <ref> has held per its reflog:
+# each entry's new value, plus the old value of the oldest entry, which
+# `reflog` does not list but `<ref>@{<count>}` resolves to. Prints nothing
+# when there is no reflog.
+reflog_commits() {
+  local shas count oldest
+  shas=$(git -C "$1" reflog --format=%H "$2" 2>/dev/null) || return 0
+  [[ -n "$shas" ]] || return 0
+  printf '%s\n' "$shas"
+  count=$(wc -l <<<"$shas" | tr -d ' ')
+  # A ref created by this log has no older value, and rev-parse fails.
+  if oldest=$(git -C "$1" rev-parse -q --verify "$2@{$count}" 2>/dev/null) &&
+    [[ ! "$oldest" =~ ^0+$ ]]; then
+    printf '%s\n' "$oldest"
+  fi
+  return 0
+}
+
+# has_commits_outside <path> <rev> <ref...>: true when <rev> has a commit not
+# reachable from any <ref> or from any entry in its reflog, so a commit that
+# was once on the remote (before a force-push) counts as pushed. The ref
+# --remotes stands for every remote-tracking ref. Any git error counts as true.
 has_commits_outside() {
-  local path="$1" rev="$2"
+  local path="$1" rev="$2" ref out
   shift 2
-  [[ -n "$(git -C "$path" rev-list -n1 "$rev" --not "$@" 2>/dev/null)" ]]
+  out=$({
+    printf '%s\n' "$rev" --not
+    for ref in "$@"; do
+      if [[ "$ref" == "--remotes" ]]; then
+        git -C "$path" for-each-ref --format='%(refname)' refs/remotes 2>/dev/null || true
+      else
+        printf '%s\n' "$ref"
+      fi
+    done | while IFS= read -r ref; do
+      printf '%s\n' "$ref"
+      reflog_commits "$path" "$ref"
+    done
+  } | git -C "$path" rev-list -n1 --stdin 2>/dev/null) || return 0
+  [[ -n "$out" ]]
+}
+
+# in_progress_op <path> <head-ref>: print rebase or bisect when the checkout at
+# <path> is in the middle of one that started on refs/heads/<head-ref>. Such a
+# checkout shows as detached in `git worktree list`.
+in_progress_op() {
+  local dir file
+  for dir in rebase-merge rebase-apply; do
+    file=$(git -C "$1" rev-parse --path-format=absolute --git-path "$dir/head-name" 2>/dev/null) || continue
+    if [[ -f "$file" && "$(<"$file")" == "refs/heads/$2" ]]; then
+      echo rebase
+      return 0
+    fi
+  done
+  file=$(git -C "$1" rev-parse --path-format=absolute --git-path BISECT_START 2>/dev/null) || return 1
+  if [[ -f "$file" && "$(<"$file")" == "$2" ]]; then
+    echo bisect
+    return 0
+  fi
+  return 1
+}
+
+# registered_head <clone> <path>: print the HEAD git recorded for the worktree
+# registered at <path>, which may no longer exist on disk.
+registered_head() {
+  local line path="" want
+  want=$(canon_path "$2")
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*) path=${line#worktree } ;;
+      "HEAD "*)
+        if [[ "$(canon_path "$path")" == "$want" ]]; then
+          printf '%s\n' "${line#HEAD }"
+          return 0
+        fi
+        ;;
+    esac
+  done < <(git -C "$1" worktree list --porcelain 2>/dev/null)
+  return 1
 }
 
 # emit_prepare <status> <path> <push-remote> <checkout> <reason>
@@ -114,23 +197,31 @@ emit_prepare() {
   exit 0
 }
 
-# branch_checkout <clone> <ref> <skip-path>: print the first checkout of <ref>,
-# other than <skip-path>.
-branch_checkout() {
-  local line path="" skip
-  skip=$(real_path "$3")
+# find_checkout <clone> <head-ref> <skip-path>: set checkout to the first
+# checkout of refs/heads/<head-ref> other than <skip-path>, counting one with a
+# rebase or bisect in progress on that branch, and set checkout_op to that
+# operation (empty when none).
+find_checkout() {
+  local line path="" skip op
+  skip=$(canon_path "$3")
+  checkout="" checkout_op=""
   while IFS= read -r line; do
     case "$line" in
       "worktree "*) path=${line#worktree } ;;
-      "branch $2")
-        if [[ "$path" != "$3" && "$(real_path "$path")" != "$skip" ]]; then
-          printf '%s\n' "$path"
+      "branch "* | detached)
+        [[ -n "$path" && "$(canon_path "$path")" != "$skip" ]] || continue
+        if op=$(in_progress_op "$path" "$2"); then
+          checkout=$path checkout_op=$op
+          return 0
+        fi
+        if [[ "$line" == "branch refs/heads/$2" ]]; then
+          checkout=$path
           return 0
         fi
         ;;
     esac
   done < <(git -C "$1" worktree list --porcelain)
-  return 1
+  return 0
 }
 
 cmd_prepare() {
@@ -145,7 +236,7 @@ cmd_prepare() {
   fi
   [[ "$head_remote" != -* ]] || die_usage "bad head remote: $head_remote"
 
-  local wt remote_ref checkout
+  local wt remote_ref stale_head=""
   wt=$(worktree_path "$repo" "$number")
 
   if [[ -z "$head_remote" || "$head_remote" == "null" ]]; then
@@ -161,6 +252,13 @@ cmd_prepare() {
     emit_prepare skipped "" "" "" "head fetch failed"
   fi
 
+  if [[ ! -e "$wt" ]] && stale_head=$(registered_head "$clone" "$wt"); then
+    # The directory was deleted but git still holds its HEAD and reflog.
+    # Re-adding it would drop them, so keep it when that loses commits.
+    if has_commits_outside "$clone" "$stale_head" "$remote_ref"; then
+      emit_prepare dirty_leftover "$wt" "" "" "deleted worktree has unpushed commits"
+    fi
+  fi
   if [[ -e "$wt" ]]; then
     if ! is_clone_worktree "$clone" "$wt"; then
       emit_prepare dirty_leftover "$wt" "" "" "path is not a babysit worktree"
@@ -173,25 +271,29 @@ cmd_prepare() {
     fi
   fi
 
-  if checkout=$(branch_checkout "$clone" "refs/heads/$head_ref" "$wt"); then
+  find_checkout "$clone" "$head_ref" "$wt"
+  if [[ -n "$checkout" ]]; then
+    if [[ -n "$checkout_op" ]]; then
+      emit_prepare busy "" "" "$checkout" "checkout has a $checkout_op in progress"
+    fi
     if is_dirty "$checkout"; then
       emit_prepare busy "" "" "$checkout" "checkout has uncommitted changes"
     fi
     if has_commits_outside "$clone" "refs/heads/$head_ref" "$remote_ref"; then
       emit_prepare busy "" "" "$checkout" "branch has unpushed commits"
     fi
-  else
-    checkout=""
   fi
 
   if [[ -e "$wt" ]]; then
     git -c core.hooksPath=/dev/null -C "$wt" checkout -q --detach "$remote_ref" >/dev/null 2>&1 ||
       emit_prepare skipped "" "" "$checkout" "worktree checkout failed"
   else
+    local add_flags=(-q --detach)
+    # -f lets git reuse the registered path of a deleted worktree, only after
+    # the check above found nothing there that is not on the remote.
+    [[ -z "$stale_head" ]] || add_flags+=(-f)
     mkdir -p "$(dirname "$wt")"
-    # -f only lets git reuse a registered path whose directory was deleted:
-    # the path does not exist here and a detached HEAD claims no branch.
-    git -c core.hooksPath=/dev/null -C "$clone" worktree add -q -f --detach "$wt" "$remote_ref" >/dev/null 2>&1 ||
+    git -c core.hooksPath=/dev/null -C "$clone" worktree add "${add_flags[@]}" "$wt" "$remote_ref" >/dev/null 2>&1 ||
       emit_prepare skipped "" "" "$checkout" "worktree add failed"
   fi
   emit_prepare ready "$wt" "$head_remote" "$checkout" ""
@@ -217,7 +319,7 @@ cmd_remove() {
   emit_remove removed
 }
 
-head_ref=""
+head_ref="" checkout="" checkout_op=""
 case "${1:-}" in
   -h | --help) usage ;;
   prepare) cmd_prepare "${@:2}" ;;
