@@ -831,6 +831,7 @@ def babysit($perms; $bases; $memo):
                          kind: "comment", trivial: false, resolved: false}),
       ($f.reviews[]? | select(.state != "PENDING")
         | {who: (.author.login // "ghost"), at: .submittedAt, id: .databaseId, url, kind: "review",
+           state,
            trivial: (.state == "COMMENTED" and ((.body // "") == "")), resolved: false}),
       ($f.threads[]? | .isResolved as $res | .comments.nodes[]?
         | {who: (.author.login // "ghost"), at: .createdAt, id: .databaseId, url,
@@ -838,9 +839,9 @@ def babysit($perms; $bases; $memo):
     ]
   | map(select(.who != $login) | . + {trusted: trusted($perms; $pr.repo)}) as $all
   # Feedback, as bucket A counts it: not trivial, not in a resolved thread, and
-  # from a bot only inline. Live means newer than my last activity, or in an
-  # unresolved thread.
-  | [$all[] | select((.trivial | not) and (.resolved | not)
+  # from a bot only inline. An approval is never feedback. Live means newer
+  # than my last activity, or in an unresolved thread.
+  | [$all[] | select((.trivial | not) and (.resolved | not) and .state != "APPROVED"
                      and ((.who | isbot | not) or .kind == "inline"))
      | . + {live: (.kind == "inline" or (.at != null and .at > $my_at))}] as $ev
   | (($pr.repo | ascii_downcase) + "#" + ($pr.number | tostring) + "/babysit") as $mk

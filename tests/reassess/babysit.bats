@@ -561,3 +561,29 @@ OK='{"baseRefName":"main","reviewDecision":"APPROVED","mergeable":"MERGEABLE","m
   [ "$(run_status '[{"name":"ci_pending","attempts":0,"capped":false},{"name":"awaiting_review","attempts":0,"capped":false}]')" = waiting_on_ci ]
   [ "$(run_status '[]')" = ready ]
 }
+
+@test "an approval with a body newer than my push is not comments" {
+  my_pr 1 "[]" "[$(rv carol 2026-10-25T00:00:00Z APPROVED LGTM)]" "$OK"
+  perm carol write
+  run_bs --no-cache
+  [ "$(bs_status)" = ready ]
+  [ "$(bs_names)" = '[]' ]
+}
+
+@test "an approval still waits on review when the decision requires it" {
+  my_pr 1 "[]" "[$(rv carol 2026-10-25T00:00:00Z APPROVED LGTM)]" \
+    "$(jq -c '.reviewDecision = "REVIEW_REQUIRED"' <<<"$OK")"
+  perm carol write
+  run_bs --no-cache
+  [ "$(bs_status)" = waiting_on_review ]
+  [ "$(bs_names)" = '["awaiting_review"]' ]
+}
+
+@test "an approval by an untrusted author is not untrusted_comments" {
+  my_pr 1 "[]" "[$(rv dave 2026-10-25T00:00:00Z APPROVED LGTM)]" "$OK"
+  perm dave read
+  run_bs --no-cache
+  [ "$(bs_status)" = ready ]
+  [ "$(bs_names)" = '[]' ]
+  [ "$(jq -c '.prs[0].untrusted' <<<"$output")" = '[]' ]
+}
