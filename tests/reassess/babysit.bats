@@ -737,3 +737,46 @@ CONFLICT="$(jq -c '.mergeable = "CONFLICTING"' <<<"$OK")"
   [ "$(jq -c '."o/r#1/ci"' "$STATE")" = '{"action":"ci","head_sha":"abc","at":"2026-10-31T00:00:00Z"}' ]
   [ "$(bs_entry | jq -c .attempts)" = '{"comments":1}' ]
 }
+
+@test "a ci_failing count survives a pending scan at a new head and resets when CI passes" {
+  REASSESS_NOW="2026-10-30T23:00:00Z" rec 'o/r#1' babysit:ci_failing sha1
+  REASSESS_NOW="2026-10-30T23:00:00Z" rec 'o/r#1' babysit:ci_failing sha1
+  my_pr 1 "[]" "[]" "$OK"
+  bsview 1 '{"headRefOid":"sha2"}'
+  checks 1 '[{"name":"build","bucket":"pending"}]'
+  before=$(cksum <"$STATE")
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(bs_names)" = '["ci_pending"]' ]
+  [ "$(bs_entry | jq -c .attempts)" = '{"ci_failing":2}' ]
+  [ "$(cksum <"$STATE")" = "$before" ]
+  checks 1 '[{"name":"build","bucket":"pass"}]'
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(bs_entry | jq -c .attempts)" = '{}' ]
+}
+
+@test "an in_progress row keeps its counts even with the blocker absent" {
+  rec 'o/r#1' babysit:conflict
+  before=$(cksum <"$STATE")
+  my_pr 1 "[]" "[]" "$OK"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.prs[0].in_progress' <<<"$output")" = true ]
+  [ "$(bs_entry | jq -c .attempts)" = '{"conflict":1}' ]
+  [ "$(cksum <"$STATE")" = "$before" ]
+}
+
+@test "a conflict count is kept while mergeable is UNKNOWN and reset when MERGEABLE" {
+  REASSESS_NOW="2026-10-30T23:00:00Z" rec 'o/r#1' babysit:conflict
+  REASSESS_NOW="2026-10-30T23:00:00Z" rec 'o/r#1' babysit:behind
+  my_pr 1 "[]" "[]" "$(jq -c '.mergeable = "UNKNOWN" | .mergeStateStatus = "UNKNOWN"' <<<"$OK")"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.prs[0].mergeable' <<<"$output")" = UNKNOWN ]
+  [ "$(bs_entry | jq -c .attempts)" = '{"conflict":1,"behind":1}' ]
+  bsview 1 "$OK"
+  run_bs --no-cache
+  [ "$status" -eq 0 ]
+  [ "$(bs_entry | jq -c .attempts)" = '{}' ]
+}

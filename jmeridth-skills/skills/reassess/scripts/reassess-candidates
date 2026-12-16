@@ -874,7 +874,7 @@ def babysit($perms; $bases; $memo):
   | {
       repo: $pr.repo, number: $pr.number, title: $pr.title, isDraft: $pr.isDraft,
       updatedAt: $pr.updatedAt, head_sha: ($f.head_sha // null), head_ref: $f.head_ref,
-      head_repo: $f.head_repo, base_ref: $f.base_ref, status: null,
+      head_repo: $f.head_repo, base_ref: $f.base_ref, mergeable: ($f.mergeable // null), status: null,
       blockers: [$names[] | {name: ., attempts: 0, capped: false}],
       failing_checks: $ci_failing, untrusted: $untrusted,
       trusted: ([$all[] | select(.trusted) | .who] | unique),
@@ -923,9 +923,17 @@ babysit_memo() {
         | ($m[$k] | if type == "object" then . else null end) as $e
         | (($e.attempts | objects) // {}) as $a
         | [$r.blockers[]?.name] as $names
-        | ($a | with_entries(select((.key | IN($names[])) and ((.value | numbers) // 0) > 0))) as $kept
         | ((try ($t - ($e.in_progress_at | fromdateiso8601)) catch null) as $age
            | $age != null and $age >= 0 and $age < $busy) as $busy_now
+        # A count resets only once its blocker is resolved, not merely unseen:
+        # never while an attempt runs, ci_failing not while CI is pending, and
+        # conflict or behind not while GitHub has not computed mergeability.
+        | (if $busy_now then $a
+           else $a | with_entries(select(((.value | numbers) // 0) > 0
+             and (.key as $b | ($b | IN($names[]))
+                  or ($b == "ci_failing" and ("ci_pending" | IN($names[])))
+                  or (($b | IN("conflict", "behind")) and $r.mergeable == "UNKNOWN"))))
+           end) as $kept
         | .rows += [$r
             | .blockers |= map((($a[.name] | numbers) // 0) as $n | .attempts = $n | .capped = ($n >= $cap))
             | .status = bs_status
@@ -987,6 +995,8 @@ apply_memo() {
 
 # save_memo <state> <memo-json> <now>: drop entries older than 30 days and
 # write the memo atomically, through a temp file and mv.
+# There is no lock: a --record landing between a scan's memo read and its mv
+# is lost. Only overlapping babysit ticks can hit that window.
 save_memo() {
   local state="$1" tmp
   mkdir -p "$(dirname "$state")" || return "$EX_GENERIC"
