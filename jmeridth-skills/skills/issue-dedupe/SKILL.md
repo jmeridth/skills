@@ -1,6 +1,6 @@
 ---
 name: issue-dedupe
-description: Sweep a repository's open GitHub issues for duplicates, close the newer duplicate in favor of the older issue, and move a good pull request from the closed duplicate onto the kept issue. Checks linked and mentioned PRs, claims, and maintainer authorship before closing anything, and batches the judgment calls into one ping. Use when the user says "dedupe issues", "check for duplicate issues", "close duplicate issues", "issue sweep", or asks reassess or a loop to also sweep issues.
+description: Sweep a repository's open GitHub issues for duplicates, close the newer duplicate in favor of the older issue, and move a good pull request from the closed duplicate onto the kept issue. Checks linked and mentioned PRs, claims, and maintainer authorship before closing anything, and batches the judgment calls into one ping. Use when the user says "dedupe issues", "check for duplicate issues", "close duplicate issues", "issue sweep", or runs `reassess dedupe`.
 argument-hint: owner/repo [--also owner/other-repo]
 ---
 
@@ -137,4 +137,4 @@ Everything else is not a ping. Report closes and retarget requests in one short 
 - Never close a PR. Retargeting asks the author to edit their own description.
 - Never edit the memo by hand. Use `--mark-swept`.
 - Never compare against closed issues. Only open issues are candidates.
-- When `reassess` is told to sweep issues too, run this skill for each repo in its scope after reassess finishes its own step 5.
+- `reassess dedupe` delegates to this skill after its own step 5, and folds the ask-first cases into its single ping. Run on its own, this skill pings by itself.

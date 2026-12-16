@@ -1,7 +1,7 @@
 ---
 name: reassess
-description: Scan open pull requests on the current repository, a repo passed in, or every monitored repo (refresh), surface the ones needing attention, and run the recommended review or comment work on its own in background subagents. Finds PRs you authored that have new comments, PRs you reviewed where the author has since pushed updates, and new PRs awaiting your review. Pings the operator only when blocked. `reassess babysit` drives my own open PRs to ready to merge unattended: merges the base on conflicts, fixes failing CI, and handles review comments. Use when the user says "reassess", "reassess refresh", "assess PRs", "check my PRs", "any PR updates", "what PRs need my attention", or "babysit my PRs". Hands off to the pr-comments and review skills when available.
-argument-hint: [babysit] [owner/repo | refresh]
+description: Scan open pull requests on the current repository, a repo passed in, or every monitored repo (refresh), surface the ones needing attention, and run the recommended review or comment work on its own in background subagents. Finds PRs you authored that have new comments, PRs you reviewed where the author has since pushed updates, and new PRs awaiting your review. Pings the operator only when blocked. `reassess babysit` drives my own open PRs to ready to merge unattended: merges the base on conflicts, fixes failing CI, and handles review comments. `reassess dedupe` also sweeps issues for duplicates through the issue-dedupe skill. Use when the user says "reassess", "reassess refresh", "assess PRs", "check my PRs", "any PR updates", "what PRs need my attention", "babysit my PRs", or "reassess and sweep issues". Hands off to the pr-comments and review skills when available.
+argument-hint: [babysit | dedupe] [owner/repo | refresh]
 ---
 
 ## Reassess Workflow
@@ -21,6 +21,8 @@ A script does the deterministic work: discovery, bucket and draft-candidate clas
 The config is read only for `refresh`. Never read it, or widen the scope, unless the user asked for it.
 
 When the first argument is `babysit`, follow "Babysit mode" below instead of steps 2 to 5.
+
+When the first argument is `dedupe`, run steps 1 to 5 as usual on the rest of the arguments, then follow "Sweep issues with dedupe" below. `babysit` and `dedupe` never combine: when both appear, print `reassess: babysit and dedupe cannot be combined` and stop without running anything.
 
 ### 1. Resolve the scope
 
@@ -185,9 +187,14 @@ Reading the answer:
 
 When several rows get `review`, the `review` skill can run them concurrently in separate orchestrator subagents.
 
-### Sweep issues when asked
+### Sweep issues with dedupe
 
-When the user asks reassess to also sweep issues (for example "reassess owner/repo and sweep issues", or a loop prompt that says so), run the `issue-dedupe` skill for each repo in scope after step 5 starts its auto rows. Fold its ask-first cases into this run's single ping. Never sweep issues unless asked.
+Only a `dedupe` argument turns this on. A request in words, such as "reassess owner/repo and sweep issues", counts as `dedupe`. Never sweep issues otherwise.
+
+- After step 5 starts its auto rows, invoke the `issue-dedupe` skill. Never reimplement its rules here; that skill and its script are the single source of truth for what counts as a duplicate and when to ask
+- Single repo: sweep that repo
+- `refresh`: sweep each distinct repo in this run's `prs` and `closed`. A configured repo with no PR activity this run is not swept
+- Fold its ask-first cases into this run's single ping. Report what it closed in one log line after the PR report, for example `Issue sweep: closed #12 as a duplicate of #9`, or `Issue sweep: nothing to close`
 
 ### When to ping the operator
 
@@ -208,7 +215,7 @@ Everything else is not a ping: clean reviews with no findings, acted rows, wait 
 - Never edit the memo by hand. Use `--record`
 - Always use the authenticated login (the script reads it from `gh api user`), never assume the username
 - **Fresh queries every invocation**: run the script again on every invocation. Never carry forward bucket assignments or "unchanged since" judgments from an earlier run in the same session; human activity between runs (an approval, a review, a push) is exactly what this workflow exists to catch. Audit: a run whose transcript reuses a prior run's table without re-running the script is invalid. The script's own cache does not break this rule: it is keyed by each PR's `updatedAt` from that run's searches
-- `refresh` runs only when the user asks. A recurring check can wrap `reassess` or `reassess refresh` with `/loop` or `/schedule`. The memo keeps the ticks from redoing work
+- `refresh` runs only when the user asks. A recurring check can wrap `reassess`, `reassess refresh` or `reassess dedupe owner/repo` with `/loop` or `/schedule`. The memo keeps the ticks from redoing work
 - Always ignore resolved review threads when deciding whether a PR has new activity (the script already does)
 - Timestamps compare in UTC as the API returns them; do not parse them into local time
 - When handing off to `pr-comments` or `review`, pass the repo explicitly
