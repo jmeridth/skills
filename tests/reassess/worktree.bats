@@ -117,16 +117,16 @@ git_shim() {
   [ ! -e "$WT" ]
 }
 
-@test "prepare skips when my local branch has unpushed commits but is not checked out" {
+@test "prepare is busy when my local branch has unpushed commits but is not checked out" {
   git -C "$CLONE" checkout -q feat
   echo local >>"$CLONE/f"
   git -C "$CLONE" commit -q -am local
   git -C "$CLONE" checkout -q main
   prepare
   [ "$status" -eq 0 ]
-  [ "$(field status)" = "skipped" ]
-  [ "$(field reason)" = "branch has unpushed commits" ]
-  [ "$(field checkout)" = "null" ]
+  [ "$(field status)" = "busy" ]
+  [ "$(field reason)" = "local branch has unpushed commits (not checked out)" ]
+  [ "$(field checkout)" = "$CLONE" ]
   [ "$(field path)" = "null" ]
   [ ! -e "$WT" ]
 }
