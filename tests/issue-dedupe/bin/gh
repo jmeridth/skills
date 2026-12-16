@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Stub gh for the issue-candidates tests. See tests/issue-dedupe/helpers.bash.
+set -euo pipefail
+
+dir="${GH_STUB_DIR:?GH_STUB_DIR not set}"
+echo "$*" >>"$dir/calls.log"
+
+if [[ -n "${GH_STUB_FAIL_MSG:-}" && "${1:-}" == "api" ]]; then
+  echo "$GH_STUB_FAIL_MSG" >&2
+  exit 1
+fi
+
+if [[ "${1:-}" == "auth" && "${2:-}" == "status" ]]; then
+  [[ -z "${GH_STUB_UNAUTH:-}" ]] || exit 1
+  exit 0
+fi
+
+# GraphQL issue query: answer with issues__<owner>_<name>.json, which holds
+# one JSON page per line, the way gh --paginate prints them.
+if [[ "${1:-}" == "api" && "${2:-}" == "graphql" ]]; then
+  owner="" name=""
+  while (($#)); do
+    case "$1" in
+      -F)
+        case "$2" in
+          owner=*) owner="${2#owner=}" ;;
+          name=*) name="${2#name=}" ;;
+        esac
+        shift 2
+        ;;
+      *) shift ;;
+    esac
+  done
+  f="$dir/issues__${owner}_${name}.json"
+  if [[ -f "$f" ]]; then
+    cat "$f"
+  else
+    echo '{"data":{"repository":{"issues":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}'
+  fi
+  exit 0
+fi
+
+echo "gh stub: unhandled: $*" >&2
+exit 1

@@ -19,6 +19,7 @@ Usage:
                       [--max-auto N] [--cache PATH | --no-cache] --config PATH
   reassess-candidates [--state PATH] --record OWNER/REPO#N ACTION HEAD_SHA
   reassess-candidates --dump-config --config PATH
+  reassess-candidates --list-repos --config PATH
   reassess-candidates --dump-queries [--closed-since WINDOW] (owner/repo | --config PATH)
   reassess-candidates --help
 
@@ -51,6 +52,12 @@ babysit entry instead: babysit:BLOCKER (conflict, behind, comments,
 ci_failing) counts an attempt and marks it in progress, babysit-done clears
 in progress, rerun notes CI re-run at HEAD_SHA, and pinged:TOKEN remembers a
 ping (letters, digits, - and _), keeping the newest 200.
+
+--list-repos prints every repo the config covers as a JSON array of
+owner/name, for sweeps that need the repos themselves rather than PR
+searches. An org entry expands to its repos, minus its exclude list, archived
+repos and repos with issues turned off. A repo entry is listed as given.
+Each repo appears once, in config order.
 
 Exit codes: 1 generic, 2 config error, 3 rate limit, 4 gh not authenticated.
 USAGE
@@ -125,6 +132,46 @@ load_config() {
         ]
       }' <<<"$raw" 2>&1) || config_fail "${out#jq: error*: }"
   printf '%s\n' "$out"
+}
+
+# list_repos <config-json>: print every repo the config covers as a JSON array
+# of owner/name. Org entries are read with one paginated GraphQL query each;
+# repositoryOwner also accepts a user account. Archived repos, repos with
+# issues turned off and excluded names are dropped. Repo entries are kept as
+# given. Duplicates are dropped by name, ignoring case, keeping the first.
+list_repos() {
+  local cfg="$1" entry org pages rc out="[]"
+  # shellcheck disable=SC2016 # $login and $endCursor are GraphQL variables
+  local query='query reassessOrgRepos($login: String!, $endCursor: String) {
+  repositoryOwner(login: $login) {
+    repositories(first: 100, after: $endCursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes { nameWithOwner name isArchived hasIssuesEnabled }
+    }
+  }
+}'
+  while IFS= read -r entry; do
+    if [[ "$(jq -r .kind <<<"$entry")" == repo ]]; then
+      out=$(jq -c --arg r "$(jq -r .repo <<<"$entry")" '. + [$r]' <<<"$out")
+      continue
+    fi
+    org=$(jq -r .org <<<"$entry")
+    pages=$(run_gh api graphql --paginate -f query="$query" -F login="$org") || {
+      rc=$?
+      return "$rc"
+    }
+    if jq -se 'any(.data.repositoryOwner == null)' <<<"$pages" >/dev/null; then
+      echo "no GitHub user or org named: $org" >&2
+      return "$EX_GENERIC"
+    fi
+    # shellcheck disable=SC2016 # $ex is a jq variable
+    out=$(jq -sc --argjson out "$out" --argjson ex "$(jq -c '.exclude | map(ascii_downcase)' <<<"$entry")" '
+      $out + [.[].data.repositoryOwner.repositories.nodes[]
+        | select((.isArchived | not) and .hasIssuesEnabled
+          and ((.name | ascii_downcase) as $n | $ex | index($n) | not))
+        | .nameWithOwner]' <<<"$pages")
+  done < <(jq -c '.monitor[]' <<<"$cfg")
+  jq -c 'reduce .[] as $r ([]; if any(.[]; ascii_downcase == ($r | ascii_downcase)) then . else . + [$r] end)' <<<"$out"
 }
 
 require_auth() {
@@ -1238,7 +1285,7 @@ babysit_remotes() {
 BABYSIT=0
 
 main() {
-  local repo="" config="" dump_config=0 dump_queries=0 cfg queries found now prs syncs top
+  local repo="" config="" dump_config=0 dump_queries=0 list_repos=0 cfg queries found now prs syncs top
   local window="3d" window_secs since closed memo applied max_auto="" cache details perms bases bm ba
   local state="${XDG_STATE_HOME:-$HOME/.local/state}/jmeridth-skills/reassess-acted.json"
   local cache_path="${XDG_STATE_HOME:-$HOME/.local/state}/jmeridth-skills/reassess-cache.json"
@@ -1281,6 +1328,7 @@ main() {
       --babysit) BABYSIT=1 ;;
       --dump-config) dump_config=1 ;;
       --dump-queries) dump_queries=1 ;;
+      --list-repos) list_repos=1 ;;
       -*)
         echo "unknown flag: $1" >&2
         usage >&2
@@ -1294,6 +1342,17 @@ main() {
   now=${REASSESS_NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
   if ((${#record[@]})); then
     record_action "$state" "${record[@]}" "$now"
+    return $?
+  fi
+
+  if ((list_repos)); then
+    [[ -n "$config" && -z "$repo" ]] || {
+      echo "--list-repos needs --config PATH and no owner/repo" >&2
+      return "$EX_GENERIC"
+    }
+    cfg=$(load_config "$config")
+    require_auth
+    list_repos "$cfg"
     return $?
   fi
 
