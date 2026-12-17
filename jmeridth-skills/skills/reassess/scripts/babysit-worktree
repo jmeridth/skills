@@ -12,6 +12,7 @@ usage() {
 Usage:
   babysit-worktree prepare <clone> <remote> <head-remote> <owner/repo> <number> <head-ref>
   babysit-worktree remove <clone> <owner/repo> <number>
+  babysit-worktree commit <path> [git-commit-args...]
   babysit-worktree --help
 
 The worktree lives at
@@ -31,6 +32,14 @@ prepare fetches <head-ref> from <head-remote> and prints
 
 remove deletes a clean worktree whose HEAD is on a remote and prints
   {"status": "removed|dirty_leftover|absent"}
+
+commit runs `git -C <path> commit --signoff <git-commit-args...>` while it
+holds one machine-wide lock, so parallel babysit runs ask the signing agent
+(for example 1Password) one at a time. When signing fails, it waits and tries
+once more. A failing hook is not retried. It prints
+  {"status": "committed|failed", "sha": ..., "reason": ...}
+  BABYSIT_COMMIT_LOCK_WAIT   seconds to wait for the lock (default 600)
+  BABYSIT_SIGN_RETRY_DELAY   seconds before the signing retry (default 5)
 
 Every status exits 0. Bad arguments exit 1.
 USAGE
@@ -327,10 +336,70 @@ cmd_remove() {
   emit_remove removed
 }
 
+# emit_commit <status> <sha> <reason>
+emit_commit() {
+  jq -cn --arg status "$1" --arg sha "$2" --arg reason "$3" '{
+      status: $status,
+      sha: (if $sha == "" then null else $sha end),
+      reason: $reason
+    }'
+  exit 0
+}
+
+# acquire_lock <dir>: take the lock with mkdir, which is atomic and needs no
+# flock (macOS lacks it). A lock whose holder died is taken over. Fails after
+# BABYSIT_COMMIT_LOCK_WAIT seconds.
+acquire_lock() {
+  local lock="$1" wait="${BABYSIT_COMMIT_LOCK_WAIT:-600}" waited=0 owner
+  mkdir -p "$(dirname "$lock")"
+  while ! mkdir "$lock" 2>/dev/null; do
+    owner=$(cat "$lock/pid" 2>/dev/null || true)
+    # An empty pid means the holder is between mkdir and writing it.
+    if [[ -n "$owner" ]] && ! kill -0 "$owner" 2>/dev/null; then
+      rm -rf "$lock"
+      continue
+    fi
+    ((waited < wait)) || return 1
+    sleep 1
+    waited=$((waited + 1))
+  done
+  echo $$ >"$lock/pid"
+}
+
+# is_sign_error <stderr>: true when git failed to sign the commit, as opposed
+# to a hook or an empty commit failing.
+is_sign_error() {
+  grep -qiE 'gpg failed to sign|failed to write commit object|1password|failed to fill whole buffer|agent returned an error|signing failed' <<<"$1"
+}
+
+cmd_commit() {
+  [[ $# -ge 1 ]] || die_usage "commit takes a worktree path"
+  local path="$1" lock err attempt
+  shift
+  if [[ ! -d "$path" ]] || ! git -C "$path" rev-parse --git-dir >/dev/null 2>&1; then
+    die_usage "not a git worktree: $path"
+  fi
+  lock="${XDG_STATE_HOME:-$HOME/.local/state}/jmeridth-skills/babysit/.commit.lock"
+  acquire_lock "$lock" || emit_commit failed "" "commit lock busy"
+  trap 'rm -rf "$lock"' EXIT
+  for attempt in 1 2; do
+    if err=$(git -C "$path" commit --signoff "$@" 2>&1 >/dev/null); then
+      emit_commit committed "$(git -C "$path" rev-parse HEAD)" ""
+    fi
+    if [[ $attempt -eq 1 ]] && is_sign_error "$err"; then
+      sleep "${BABYSIT_SIGN_RETRY_DELAY:-5}"
+      continue
+    fi
+    break
+  done
+  emit_commit failed "" "$(tail -n 5 <<<"$err")"
+}
+
 head_ref="" checkout="" checkout_op=""
 case "${1:-}" in
   -h | --help) usage ;;
   prepare) cmd_prepare "${@:2}" ;;
   remove) cmd_remove "${@:2}" ;;
+  commit) cmd_commit "${@:2}" ;;
   *) die_usage "unknown command: ${1:-}" ;;
 esac
