@@ -127,14 +127,53 @@ run_script() {
   [ "$(jq -c '[.issues[0].claims[] | [.login, .via, .at]]' <<<"$output")" = '[["dana","assignee",null],["erin","comment","2026-12-03T00:00:00Z"],["gus","comment","2026-12-05T00:00:00Z"]]' ]
 }
 
-@test "truncates long bodies and survives a deleted author" {
-  long=$(printf 'x%.0s' {1..2500})
+@test "keeps the head and tail of long bodies and survives a deleted author" {
+  long="$(printf 'x%.0s' {1..2500})$(printf 'y%.0s' {1..1500})"
   extra=$(jq -cn --arg b "$long" '{body: $b, author: null}')
   issues_fixture o/r "$(page "$(issue 5 2026-12-01T00:00:00Z alice NONE "$extra")")"
   run_script o/r
   [ "$status" -eq 0 ]
-  [ "$(jq '.issues[0].body | length' <<<"$output")" -eq 2000 ]
+  [ "$(jq '.issues[0].body | length' <<<"$output")" -eq 3007 ]
+  [ "$(jq -r '.issues[0].body | startswith("xx") and endswith("yy") and contains("\n[...]\n")' <<<"$output")" = "true" ]
   [ "$(jq -r '.issues[0].author' <<<"$output")" = "ghost" ]
+}
+
+@test "keeps a body of up to 3000 characters whole" {
+  body=$(printf 'x%.0s' {1..2500})
+  extra=$(jq -cn --arg b "$body" '{body: $b}')
+  issues_fixture o/r "$(page "$(issue 5 2026-12-01T00:00:00Z alice NONE "$extra")")"
+  run_script o/r
+  [ "$(jq '.issues[0].body | length' <<<"$output")" -eq 2500 ]
+}
+
+@test "reports an offer in the issue body as the author's claim, even past the kept text" {
+  body="$(printf 'x%.0s' {1..2500})$(printf 'y%.0s' {1..1500}) Happy to open a PR with the fix."
+  extra=$(jq -cn --arg b "$body" '{body: $b}')
+  issues_fixture o/r "$(page "$(issue 5 2026-12-01T00:00:00Z alice NONE "$extra")")"
+  run_script o/r
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.issues[0].claims[] | [.login, .via, .at]]' <<<"$output")" = '[["alice","body","2026-12-01T00:00:00Z"]]' ]
+  [ "$(jq -r '.issues[0].claims[0].text | contains("Happy to open a PR")' <<<"$output")" = "true" ]
+}
+
+@test "matches the common ways people offer a fix" {
+  for phrase in "I'll open a PR" "I would be happy to submit a fix" "If this looks good, I can send it" \
+    "I can open a PR for this" "I'd like to fix this" "Willing to work on it"; do
+    extra=$(jq -cn --arg b "Bug details. $phrase" '{body: $b}')
+    issues_fixture o/r "$(page "$(issue 5 2026-12-01T00:00:00Z alice NONE "$extra")")"
+    run_script o/r
+    [ "$(jq -r '.issues[0].claims[0].via // "none"' <<<"$output")" = "body" ] || {
+      echo "missed: $phrase"
+      false
+    }
+  done
+}
+
+@test "a body with no offer adds no claim" {
+  extra=$(jq -cn '{body: "Steps to reproduce: run pvtr. Expected exit 0."}')
+  issues_fixture o/r "$(page "$(issue 5 2026-12-01T00:00:00Z alice NONE "$extra")")"
+  run_script o/r
+  [ "$(jq '.issues[0].claims | length' <<<"$output")" -eq 0 ]
 }
 
 @test "--also adds another repo's open issues for cross-repo checks" {

@@ -72,7 +72,8 @@ A PR passes the gates when all of these hold:
 
 Read `claims` on the kept issue.
 
-- A claim is an assignee, or a comment that reads like "I'd like to work on this". Read the comment `text` to confirm it is a real claim.
+- A claim is an assignee, a comment that reads like "I'd like to work on this", or an offer to fix it in the issue author's own body (`via: body`, such as "Happy to open a PR"). Read the claim's `text` to confirm it is a real claim.
+- The script scans the whole body for an offer, but returns only the head and tail of a body over 3000 characters. Fetch the issue when the middle matters for a duplicate judgment.
 - When the kept issue was claimed less than 7 days ago and the claimant has no PR, do not retarget another author's PR onto it. Ask first.
 - When the claim is 7 or more days old with no PR, the claim has lapsed. Treat the issue as unclaimed.
 
