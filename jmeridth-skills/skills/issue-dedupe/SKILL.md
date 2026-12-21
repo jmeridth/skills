@@ -8,7 +8,7 @@ argument-hint: owner/repo [--also owner/other-repo]
 
 Run this unattended. It closes clear duplicates and asks PR authors to retarget on its own, and pings the operator only for the cases listed under "Ask first".
 
-A script does the gathering: every open issue, its linked and mentioned PRs, its claims, and which issues are new since the last sweep. Judging whether two issues ask for the same thing stays with you. Never recompute what the script reports.
+A script does the gathering: every open issue, its linked and mentioned PRs, its claims, the issue author's own offer to fix it, and which issues are new since the last sweep. Judging whether two issues ask for the same thing stays with you. Never recompute what the script reports.
 
 ### 1. Run the script (mandatory, always first)
 
@@ -77,7 +77,22 @@ Read `claims` on the kept issue.
 - When the kept issue was claimed less than 7 days ago and the claimant has no PR, do not retarget another author's PR onto it. Ask first.
 - When the claim is 7 or more days old with no PR, the claim has lapsed. Treat the issue as unclaimed.
 
-### 6. Act
+### 6. Flag offers waiting on a maintainer
+
+An issue author who offers to fix their own issue gets first claim on the PR. Our silence never makes that claim lapse. Read `offers` and `offers_new`:
+
+- `waiting`: the author offered, and no maintainer has replied since. Check the bug is still real on the default branch, then propose a go-ahead comment, or a pointer to the PR or commit that already fixed it
+- `taken`: the author offered, got no reply, and someone else's PR (`other_prs`) is open for the issue. Propose a comment asking the issue author whether they still want it, with a 3-day reply window. `reassess` holds that PR until then
+- Ping only the numbers in `offers_new`. After pinging, record them so later sweeps stay quiet:
+
+  ```bash
+  "$SCRIPT" --mark-offers owner/repo 12,40
+  ```
+
+- A maintainer reply moves an offer to `replied`, and 7 days after the reply to `lapsed`. Neither is listed in `offers`
+- A feature offer that adds a command, flag, config key or exported API needs the operator's scope decision before any go-ahead. Say so in the ping
+
+### 7. Act
 
 Close a duplicate with the older issue's number or URL:
 
@@ -107,7 +122,7 @@ Ask a PR author to retarget with one PR comment:
 :robot: #612 was closed as a duplicate of #598. Could you change "Fixes #612" in the description to "Fixes #598" so this PR closes the issue we kept?
 ```
 
-### 7. Record the sweep
+### 8. Record the sweep
 
 After acting, record the run's `now` so the next sweep compares only issues created after it:
 
@@ -129,6 +144,7 @@ Batch all of these from one sweep into a single message to the operator, one lin
 - Swapping which issue to keep
 - A duplicate's PR that fails a gate, or a PR on each issue
 - A recent claim on the kept issue that conflicts with another author's PR
+- Each issue in `offers_new`, with the proposed comment
 
 Everything else is not a ping. Report closes and retarget requests in one short log line.
 

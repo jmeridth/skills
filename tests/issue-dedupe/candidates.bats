@@ -190,3 +190,77 @@ run_script() {
   [ "$status" -eq 1 ]
   [[ "$stderr" == *"--also expects OWNER/REPO"* ]]
 }
+
+# ic <login> <createdAt> <body> [association]: one issue comment node.
+ic() { jq -cn --arg l "$1" --arg t "$2" --arg b "$3" --arg a "${4:-NONE}" '{author: {login: $l}, authorAssociation: $a, createdAt: $t, body: $b}'; }
+
+@test "an author offer with no maintainer reply is a waiting offer" {
+  issues_fixture o/r "$(page "$(issue 5 2026-12-01T00:00:00Z alice NONE '{"body": "Happy to open a PR for this."}')")"
+  run_script o/r
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.issues[0].offer | [.by, .at, .status, .maintainer_reply_at]' <<<"$output")" = '["alice","2026-12-01T00:00:00Z","waiting",null]' ]
+  [ "$(jq -c '[.offers[].number]' <<<"$output")" = '[5]' ]
+  [ "$(jq -c '.offers_new' <<<"$output")" = '[5]' ]
+}
+
+@test "an offer in the author's own comment counts, another person's does not" {
+  issues_fixture o/r "$(page \
+    "$(issue 5 2026-12-01T00:00:00Z alice NONE "{\"comments\": {\"nodes\": [$(ic alice 2026-12-02T00:00:00Z "I'd like to work on this")]}}")" \
+    "$(issue 6 2026-12-01T00:00:00Z alice NONE "{\"comments\": {\"nodes\": [$(ic carol 2026-12-02T00:00:00Z "I'd like to work on this")]}}")")"
+  run_script o/r
+  [ "$(jq -c '[.issues[] | .offer.at]' <<<"$output")" = '["2026-12-02T00:00:00Z",null]' ]
+}
+
+@test "another author's open PR makes the offer taken" {
+  issues_fixture o/r "$(page "$(issue 5 2026-12-01T00:00:00Z alice NONE \
+    "{\"body\": \"I can open a PR\", \"closedByPullRequestsReferences\": {\"nodes\": [$(pr_ref o/r 9)]}}")")"
+  run_script o/r
+  [ "$(jq -c '.offers[0] | [.status, .other_prs]' <<<"$output")" = '["taken",[{"repo":"o/r","number":9,"author":"bob"}]]' ]
+}
+
+@test "no offer when the issue author has a PR open" {
+  issues_fixture o/r "$(page "$(issue 5 2026-12-01T00:00:00Z bob NONE \
+    "{\"body\": \"I can open a PR\", \"closedByPullRequestsReferences\": {\"nodes\": [$(pr_ref o/r 9)]}}")")"
+  run_script o/r
+  [ "$(jq -c '.issues[0].offer' <<<"$output")" = 'null' ]
+  [ "$(jq -c '.offers' <<<"$output")" = '[]' ]
+}
+
+@test "no offer from a maintainer author" {
+  issues_fixture o/r "$(page "$(issue 5 2026-12-01T00:00:00Z alice MEMBER '{"body": "Happy to open a PR"}')")"
+  run_script o/r
+  [ "$(jq -c '.issues[0].offer' <<<"$output")" = 'null' ]
+}
+
+@test "a maintainer reply moves the offer to replied, then lapsed after 7 days" {
+  issues_fixture o/r "$(page \
+    "$(issue 5 2026-12-01T00:00:00Z alice NONE "{\"body\": \"Happy to open a PR\", \"comments\": {\"nodes\": [$(ic me 2026-12-10T00:00:00Z 'Go ahead' MEMBER)]}}")" \
+    "$(issue 6 2026-12-01T00:00:00Z alice NONE "{\"body\": \"Happy to open a PR\", \"comments\": {\"nodes\": [$(ic me 2026-12-02T00:00:00Z 'Go ahead' MEMBER)]}}")")"
+  run_script o/r
+  [ "$(jq -c '[.issues[].offer | [.status, .maintainer_reply_at]]' <<<"$output")" = '[["replied","2026-12-10T00:00:00Z"],["lapsed","2026-12-02T00:00:00Z"]]' ]
+  [ "$(jq -c '.offers' <<<"$output")" = '[]' ]
+}
+
+@test "a maintainer comment before the offer is not a reply" {
+  issues_fixture o/r "$(page "$(issue 5 2026-12-01T00:00:00Z alice NONE \
+    "{\"comments\": {\"nodes\": [$(ic me 2026-12-02T00:00:00Z 'Thanks' MEMBER), $(ic alice 2026-12-03T00:00:00Z 'Happy to open a PR')]}}")")"
+  run_script o/r
+  [ "$(jq -r '.issues[0].offer.status' <<<"$output")" = "waiting" ]
+}
+
+@test "--mark-offers hides reported offers from offers_new and accumulates" {
+  issues_fixture o/r "$(page "$(issue 5 2026-12-01T00:00:00Z alice NONE '{"body": "Happy to open a PR"}')" \
+    "$(issue 6 2026-12-01T00:00:00Z alice NONE '{"body": "Happy to open a PR"}')")"
+  run_script --mark-offers o/r 5
+  [ "$status" -eq 0 ]
+  run_script --mark-offers o/r 5,7
+  run_script o/r
+  [ "$(jq -c '[[.offers[].number], .offers_new]' <<<"$output")" = '[[5,6],[6]]' ]
+  [ "$(jq -c '.["o/r"].offers_seen' "$XDG_STATE_HOME/jmeridth-skills/issue-dedupe.json")" = '[5,7]' ]
+}
+
+@test "--mark-offers rejects a malformed list" {
+  run_script --mark-offers o/r 5,x
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"issue numbers"* ]]
+}

@@ -91,7 +91,7 @@ if [[ "${1:-}" == "api" && "${2:-}" == "graphql" && "$*" == *"query reassessBatc
         files: {nodes: ($v.files // [])},
         reviewThreads: $t
       } + ($v | with_entries(select(.key as $k
-          | ["mergeable", "mergeStateStatus", "reviewDecision", "baseRefName", "headRefName", "headRepository"]
+          | ["mergeable", "mergeStateStatus", "reviewDecision", "baseRefName", "headRefName", "headRepository", "createdAt", "closingIssuesReferences"]
           | index($k)))) + (if $c == null then {} else {head: $c} end))}' <<<"$nodes")
   done
   jq -c '{data: .}' <<<"$nodes"
