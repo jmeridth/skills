@@ -63,7 +63,9 @@ Output:
 {
   "prs": [{"repo": "", "number": 0, "title": "", "author": "", "bucket": "A|B|C|null",
            "isDraft": false, "draft_candidate": false, "maintainer_wait": false,
-           "head_sha": "", "action": "comments|review|wait|draft", "acted": false, "auto": false,
+           "offer_holds": [{"number": 0, "by": "", "offer_at": "", "reply_at": "or null",
+                            "answer_at": "or null", "state": "ask|asked|go_ahead|answered"}],
+           "head_sha": "", "action": "comments|review|wait|hold|draft", "acted": false, "auto": false,
            "ci_awaiting": [0], "ci_risk_paths": [], "ci_scanned": false,
            "reasons": [], "roles": [], "updatedAt": "", "clone_path": "or null",
            "raw": {"last_other_activity": "", "my_last_activity": "", "my_last_review": "",
@@ -88,12 +90,18 @@ What the buckets mean (the script applies these; use them to explain, not to rec
 - Bucket B rows are never gated. When another maintainer has engaged, `reasons` notes it
 - **Draft candidate** is a flag, not a bucket: required checks failing, or no author activity 7+ days after my review. A review of mine that approved the PR never counts. It never applies to my PRs or drafts
 - **Closed**: a PR I reviewed or commented on that merged or closed inside the window, newest first. It is never a row and never takes an action. A PR reopened since then is left out, since the open searches report it
-- **`action`** is the recommended action: `comments` for A, `review` for B and C, `wait` for a C row with `maintainer_wait`, `draft` for a draft candidate with no bucket
+- **Offer hold** (`offer_holds`, action `hold`): a bucket C PR closes an issue whose author offered to fix it (in the issue body or their own comment), and the PR author is someone else. Issue authors who are maintainers never hold a PR. The issue author gets first claim:
+  - `ask`: no maintainer has replied since the offer. Ask the issue author whether they still want it
+  - `asked`: a maintainer replied after the PR opened. The issue author has 3 days to answer
+  - `go_ahead`: a maintainer replied before the PR opened. The issue author has 7 days to open their own PR
+  - `answered`: the issue author replied after the maintainer. The operator decides
+  - A hold past its window lapses, and the row goes back to `review`
+- **`action`** is the recommended action: `comments` for A, `review` for B and C, `hold` for a C row with `offer_holds`, `wait` for a C row with `maintainer_wait`, `draft` for a draft candidate with no bucket
 - **`acted`**: the memo holds this row's action at its current head SHA
 - **`ci_awaiting`**: IDs of CI runs at the head SHA that wait for maintainer approval (fork PRs). Always empty on my own PRs
 - **`ci_risk_paths`**: changed files that run as CI or build code or change what CI trusts (`.github/`, Makefiles, shell scripts, `go.mod`/`go.sum`, Dockerfiles, GoReleaser config, `scripts/`)
 - **`ci_scanned`**: the memo holds a CI-safety scan of this PR at its current head SHA
-- **`auto`**: run this row's action now without asking. Only `review` and `comments` rows that are not `acted` qualify, up to the cap. `draft` and `wait` rows are never `auto`
+- **`auto`**: run this row's action now without asking. Only `review` and `comments` rows that are not `acted` qualify, up to the cap. `draft`, `wait` and `hold` rows are never `auto`
 
 ### 3. Apply judgment
 
@@ -169,6 +177,7 @@ The user can still answer with row numbers at any time. Actions the user can giv
 | `comments` | Invoke the `pr-comments` skill. Bucket A rows |
 | `draft` | Move the PR to draft with `gh pr ready {number} --repo {repo} --undo`. Valid on any row flagged as a draft candidate |
 | `wait` | Do nothing yet: another maintainer is waiting on the author. A bare number on a `wait` row does nothing. The user can still answer `review` for the row to review it anyway |
+| `hold` | Do nothing yet: the linked issue's author gets first claim. A bare number on a `hold` row does nothing. The user can still answer `review` for the row |
 | `redo` | Run the row's action again even though it is `acted` |
 | `details` | Show the row's `reasons` and `raw` timestamps. Changes nothing |
 | `skip` | Do nothing with the row |
@@ -210,11 +219,12 @@ Ping only when blocked, and batch every ping from one run into a single message.
 
 - A review returned `needs-decision` (a "should we do this?" answer of no or unclear, or a maintainer wait)
 - A `draft` row: moving someone else's PR to draft needs per-PR approval
+- A `hold` row in state `ask` or `answered`. For `ask`, propose a comment on the issue asking its author whether they still want it, with a 3-day reply window. For `answered`, quote the answer and propose who keeps the fix. Ask once per state: after pinging, record the row with `--record owner/repo#N hold:<state> <head_sha>`, using the first entry of `offer_holds`
 - A CI-safety scan returned RISK, or a CI approval call was refused
 - The script exited non-zero (config, rate limit, auth, or other failure)
 - A `pr-comments` run needs a decision its own skill says to hand back
 
-Everything else is not a ping: clean reviews with no findings, acted rows, wait rows, deferred rows and skipped syncs. Put them in a short log line, not a question.
+Everything else is not a ping: clean reviews with no findings, acted rows, wait rows, `hold` rows in state `asked` or `go_ahead`, deferred rows and skipped syncs. Put them in a short log line, not a question.
 
 ### Rules
 

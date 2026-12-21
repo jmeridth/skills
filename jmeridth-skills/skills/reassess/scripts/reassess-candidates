@@ -44,7 +44,7 @@ are read once. Default:
 ${XDG_STATE_HOME:-~/.local/state}/jmeridth-skills/reassess-cache.json.
 Deleting it is always safe. --no-cache neither reads nor writes it.
 
---record writes ACTION (review, comments, or ci) at HEAD_SHA for one PR to
+--record writes ACTION (review, comments, ci, or hold:<state>) at HEAD_SHA for one PR to
 the memo and prunes entries older than 30 days. It needs no gh auth. A ci
 entry marks the PR's diff as scanned for CI safety at that head; it is kept
 apart from the review or comments entry. Babysit actions update the PR's
@@ -304,7 +304,7 @@ PARALLEL=4
 CHECKS_TTL=1800
 # My own PRs read for babysit are reused for at most this many seconds.
 BABYSIT_TTL=300
-CACHE_VERSION=1
+CACHE_VERSION=2
 # A cached push permission is looked up again after PERM_TTL seconds.
 PERM_TTL=86400
 
@@ -545,7 +545,8 @@ closed_details() {
 
 # Fields read for every PR. Comments, reviews and commits keep their newest
 # 100, files and review threads their first 100.
-PR_FIELDS='headRefOid
+PR_FIELDS='headRefOid createdAt
+closingIssuesReferences(first: 5) { nodes { number createdAt authorAssociation body author { login } comments(last: 50) { nodes { author { login } authorAssociation createdAt body } } } }
 comments(last: 100) { nodes { author { login __typename } databaseId url authorAssociation createdAt body } }
 reviews(last: 100) { nodes { author { login __typename } databaseId url authorAssociation submittedAt state body } }
 commits(last: 100) { nodes { commit { committedDate authors(first: 10) { nodes { user { login } } } } } }
@@ -611,7 +612,13 @@ def bot_login($bs):
   then .author.login += "[bot]" else . end;
 def facts($bs):
   if . == null then error("pull request not found") else . end
-  | {head_sha: .headRefOid,
+  | {head_sha: .headRefOid, created_at: (.createdAt // null),
+     issues: [.closingIssuesReferences.nodes[]?
+              | {number, created_at: .createdAt, author: (.author.login // "ghost"),
+                 assoc: (.authorAssociation // "NONE"), body: (.body // ""),
+                 comments: [.comments.nodes[]? | {who: (.author.login // "ghost"),
+                            assoc: (.authorAssociation // "NONE"), at: .createdAt,
+                            body: (.body // "")}]}],
      comments: [.comments.nodes[]? | bot_login($bs)], reviews: [.reviews.nodes[]? | bot_login($bs)],
      commits: [.commits.nodes[]? | .commit
                | {committedDate, authors: [.authors.nodes[]? | {login: .user.login}]}],
@@ -747,6 +754,32 @@ def isbot: endswith("[bot]");
 def latest: if length == 0 then null else max end;
 def secs: fromdateiso8601;
 def days_ago: ((($now | secs) - secs) / 86400 | floor | tostring) + " days ago";
+def maint: IN("MEMBER", "OWNER", "COLLABORATOR");
+# offers($pr): closing issues of the PR whose non-maintainer author offered to
+# fix them and is not the PR author. A maintainer reply before the PR
+# opened is a go-ahead and holds the PR for 7 days; one after it asks the
+# issue author first and holds for 3 days. No reply, or an answer from the
+# issue author, holds it until the operator decides.
+def offers($pr):
+  ($pr.facts.created_at // null) as $opened
+  | [$pr.facts.issues[]?
+     | . as $i
+     | select($i.author != $pr.author and ($i.assoc | maint | not))
+     | (if ($i.body | test($claim_re; "i")) then $i.created_at
+        else ([$i.comments[] | select(.who == $i.author and (.body | test($claim_re; "i"))) | .at]
+              | min) end) as $offer_at
+     | select($offer_at != null)
+     | ([$i.comments[] | select(.who != $i.author and (.assoc | maint) and .at > $offer_at) | .at]
+        | latest) as $reply
+     | ([$i.comments[] | select($reply != null and .who == $i.author and .at > $reply) | .at]
+        | latest) as $answer
+     | (if $reply != null and $opened != null and $reply < $opened then 604800 else 259200 end) as $window
+     | {number: $i.number, by: $i.author, offer_at: $offer_at, reply_at: $reply, answer_at: $answer,
+        state: (if $reply == null then "ask"
+                elif $answer != null then "answered"
+                elif (($now | secs) - ($reply | secs)) < $window
+                then (if $window == 604800 then "go_ahead" else "asked" end)
+                else "lapsed" end)}];
 def classify:
   . as $pr
   | $pr.facts as $f
@@ -806,17 +839,20 @@ def classify:
        (if $head != null and $head > $my_touch then "B" else null end)
      elif ($pr.isDraft | not) then "C"
      else null end) as $bucket
+  | (if $bucket == "C" then [offers($pr)[] | select(.state != "lapsed")] else [] end) as $holds
   | ($bucket == "C" and $recent and ($asked | not)) as $wait
   | ($theirs and ($pr.isDraft | not) and (($failing | length) > 0 or $stale)) as $draftable
   | (if $bucket == "A" then "comments"
      elif $bucket == "B" then "review"
-     elif $bucket == "C" then (if $wait then "wait" else "review" end)
+     elif $bucket == "C" then
+       (if ($holds | length) > 0 then "hold" elif $wait then "wait" else "review" end)
      elif $draftable then "draft"
      else null end) as $action
   | {
       repo: $pr.repo, number: $pr.number, title: $pr.title, author: $pr.author,
       isDraft: $pr.isDraft, updatedAt: $pr.updatedAt, roles: $pr.roles,
       bucket: $bucket, draft_candidate: $draftable, maintainer_wait: $wait,
+      offer_holds: $holds,
       head_sha: ($f.head_sha // null), action: $action,
       ci_awaiting: ($f.awaiting // []),
       ci_risk_paths: [$f.files[]? | select(test($risk_re))],
@@ -845,6 +881,11 @@ def classify:
            else [] end)
         + (if $bucket == "A" and ($bots | length) > 0
            then ["bot review with inline comments from " + ($bots | join(", "))] else [] end)
+        + [$holds[] | "issue #\(.number) author \(.by) offered to fix it: "
+            + (if .state == "ask" then "ask them first"
+               elif .state == "answered" then "they answered; decide"
+               elif .state == "asked" then "asked \(.reply_at | days_ago), waiting 3 days"
+               else "go-ahead \(.reply_at | days_ago), theirs for 7 days" end)]
         + (if ($failing | length) > 0 then ["required checks failing: " + ($failing | join(", "))] else [] end)
         + (if $theirs and $stale then ["no author activity for 7+ days after my review"] else [] end)
         + (if $checks.state == "unavailable" then ["required checks unavailable"] else [] end)
@@ -862,7 +903,7 @@ def classify:
 # (newest first).
 classify_all() {
   # shellcheck disable=SC2016 # the jq program reads $login, $now, $risk_re
-  jq -c --arg login "$LOGIN" --arg now "$2" --arg risk_re "$CI_RISK_RE" "$CLASSIFY_JQ"'
+  jq -c --arg login "$LOGIN" --arg now "$2" --arg risk_re "$CI_RISK_RE" --arg claim_re "$CLAIM_RE" "$CLASSIFY_JQ"'
     def rank: {"A": 0, "B": 1, "C": 2}[.bucket // ""] // 3;
     map(classify)
     | map(select(.bucket != null or .draft_candidate))
@@ -953,7 +994,7 @@ def babysit($perms; $bases; $memo):
 # kept only with feedback or a failing required check.
 babysit_all() {
   # shellcheck disable=SC2016 # all $names are jq variables
-  jq -c --arg login "$LOGIN" --arg now "$2" --arg risk_re "$CI_RISK_RE" \
+  jq -c --arg login "$LOGIN" --arg now "$2" --arg risk_re "$CI_RISK_RE" --arg claim_re "$CLAIM_RE" \
     --slurpfile perms <(printf '%s' "$3") --slurpfile bases <(printf '%s' "$4") \
     --slurpfile memo <(printf '%s' "$5") \
     "$CLASSIFY_JQ$TRUSTED_JQ$BS_STATUS_JQ$BABYSIT_JQ"'
@@ -1029,7 +1070,11 @@ babysit_auto() {
 }
 
 AUTO_ACTIONS='["review", "comments"]'
-RECORD_ACTIONS='["review", "comments", "ci"]'
+
+# Text that offers to fix an issue. Keep it identical to CLAIM_RE in the
+# issue-dedupe skill (issue-candidates); a test checks they match.
+CLAIM_RE="assign (it |this )?(to )?me|i('d| would) (like|love) to (work|take|pick|fix|open|submit|send|contribute)|i('ll| will) (take|work on|pick|fix|open|submit|send|raise)|can i (work|take|pick|fix|open|submit|send)|(i'm|i am) working on (this|it)|i('ve| have) started|(happy|glad|willing) to (work|take|pick|fix|open|submit|send|raise|contribute)|i can (open|submit|send|raise) (a )?(pr|pull)|if this looks good"
+RECORD_ACTIONS='["review", "comments", "ci", "hold:ask", "hold:asked", "hold:go_ahead", "hold:answered"]'
 # Paths that run as CI or build code, or change what CI trusts. A PR touching
 # any of them needs its diff read before its waiting CI runs are approved.
 CI_RISK_RE='^\.github/|(^|/)Makefile$|\.(sh|bash)$|(^|/)go\.(mod|sum)$|(^|/)Dockerfile|(^|/)\.goreleaser|(^|/)scripts?/'
@@ -1058,8 +1103,12 @@ apply_memo() {
           | (($p.repo | ascii_downcase) + "#" + ($p.number | tostring)) as $k
           | ($m[$k]) as $e
           | ($m[$k + "/ci"]) as $ci
+          # A hold is acted per state, so an issue author answering after the
+          # first ping pings again at the same head.
+          | (if $p.action == "hold" then "hold:" + ($p.offer_holds[0].state // "")
+             else $p.action end) as $want
           | .acted = ($e != null and $p.head_sha != null
-                      and $e.head_sha == $p.head_sha and $e.action == $p.action)
+                      and $e.head_sha == $p.head_sha and $e.action == $want)
           | .ci_scanned = ($ci != null and $p.head_sha != null and $ci.head_sha == $p.head_sha))
     | reduce range(0; length) as $i ({prs: ., n: 0, deferred: 0};
         .prs[$i] as $p
@@ -1102,8 +1151,8 @@ record_action() {
   fi
   if ! jq -e --arg a "$action" 'index($a) != null' >/dev/null <<<"$RECORD_ACTIONS" &&
     [[ ! "$action" =~ $BS_RECORD_RE ]]; then
-    echo "--record action must be review, comments, ci, babysit:<conflict|behind|comments|ci_failing>," \
-      "babysit-done, rerun, or pinged:<token>, got: $action" >&2
+    echo "--record action must be review, comments, ci, hold:<ask|asked|go_ahead|answered>," \
+      "babysit:<conflict|behind|comments|ci_failing>, babysit-done, rerun, or pinged:<token>, got: $action" >&2
     return "$EX_GENERIC"
   fi
   if [[ ! "$sha" =~ ^[0-9A-Za-z]+$ ]]; then
