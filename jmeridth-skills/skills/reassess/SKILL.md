@@ -1,7 +1,7 @@
 ---
 name: reassess
-description: Scan open pull requests on the current repository, a repo passed in, or every monitored repo (refresh), surface the ones needing attention, and run the recommended review or comment work on its own in background subagents. Finds PRs you authored that have new comments, PRs you reviewed where the author has since pushed updates, and new PRs awaiting your review. Pings the operator only when blocked. `reassess babysit` drives my own open PRs to ready to merge unattended: merges the base on conflicts, fixes failing CI, and handles review comments. `reassess dedupe` also sweeps issues for duplicates through the issue-dedupe skill. Use when the user says "reassess", "reassess refresh", "assess PRs", "check my PRs", "any PR updates", "what PRs need my attention", "babysit my PRs", or "reassess and sweep issues". Hands off to the pr-comments and review skills when available.
-argument-hint: [babysit | dedupe [all]] [owner/repo | refresh]
+description: Scan open pull requests on the current repository, a repo passed in, or every monitored repo (refresh), surface the ones needing attention, and run the recommended review or comment work on its own in background subagents. Finds PRs you authored that have new comments, PRs you reviewed where the author has since pushed updates, and new PRs awaiting your review. Pings the operator only when blocked. `reassess babysit` drives my own open PRs to ready to merge unattended: merges the base on conflicts, fixes failing CI, and handles review comments. `reassess dedupe` also sweeps issues for duplicates through the issue-dedupe skill. Every run also scans private security advisories through the triage skill and asks before any advisory change. Use when the user says "reassess", "reassess refresh", "assess PRs", "check my PRs", "any PR updates", "what PRs need my attention", "babysit my PRs", or "reassess and sweep issues". Hands off to the pr-comments and review skills when available.
+argument-hint: [babysit | dedupe [all]] [owner/repo | refresh] [--no-advisories]
 ---
 
 ## Reassess Workflow
@@ -21,6 +21,8 @@ A script does the deterministic work: discovery, bucket and draft-candidate clas
 The config is read only for `refresh`. Never read it, or widen the scope, unless the user asked for it.
 
 When the first argument is `babysit`, follow "Babysit mode" below instead of steps 2 to 5.
+
+Every mode except `babysit` also runs "Scan security advisories" below, unless the arguments include `--no-advisories`. Remove that flag before reading the other arguments.
 
 When the first argument is `dedupe`, run steps 1 to 5 as usual on the rest of the arguments, then follow "Sweep issues with dedupe" below. `babysit` and `dedupe` never combine: when both appear, print `reassess: babysit and dedupe cannot be combined` and stop without running anything.
 
@@ -213,6 +215,17 @@ Only a `dedupe` argument turns this on. A request in words, such as "reassess ow
 - `all` needs `refresh`. With `owner/repo` or no repo, print `reassess: dedupe all needs refresh` and stop
 - Fold its ask-first cases into this run's single ping. Report what it closed in one log line after the PR report, for example `Issue sweep: closed #12 as a duplicate of #9`, or `Issue sweep: nothing to close`
 
+### Scan security advisories
+
+Run this on every run except `babysit`, and skip it only when the arguments include `--no-advisories`. Never reimplement the `triage` skill's rules here; that skill and its script are the single source of truth.
+
+- Before step 5 starts its auto rows, invoke the `triage` skill in scan mode: `triage scan owner/repo`
+- Single repo: scan that repo
+- `refresh`: scan every repo the config covers, from `"$SCRIPT" --list-repos --config ~/.config/jmeridth-skills/config.yaml`. One API call per repo keeps this cheap
+- A repo whose scan reports `access: "denied"` gets one log line, not a ping
+- **Embargo warning.** When a repo has any advisory in triage or draft, add these lines to the brief of every review started for that repo in step 5: "This repository has unpublished security advisories. Never describe a vulnerability, exploit input, or bypass in a public comment. Return any security finding as `needs-decision`, and do not post it." Never name the advisories or their details in the brief
+- Fold the scan's lines into this run's single ping. Never change an advisory from here: every advisory change goes through a full `triage owner/repo` run and the operator's yes
+
 ### When to ping the operator
 
 Ping only when blocked, and batch every ping from one run into a single message. Blocked means one of:
@@ -223,6 +236,7 @@ Ping only when blocked, and batch every ping from one run into a single message.
 - A CI-safety scan returned RISK, or a CI approval call was refused
 - The script exited non-zero (config, rate limit, auth, or other failure)
 - A `pr-comments` run needs a decision its own skill says to hand back
+- The advisory scan reported news: a new, changed, or aging advisory
 
 Everything else is not a ping: clean reviews with no findings, acted rows, wait rows, `hold` rows in state `asked` or `go_ahead`, deferred rows and skipped syncs. Put them in a short log line, not a question.
 
