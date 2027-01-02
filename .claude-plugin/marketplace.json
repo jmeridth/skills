@@ -12,6 +12,10 @@
     {
       "name": "jmeridth-skills",
       "source": "./jmeridth-skills",
+      "author": {
+        "name": "Jason Meridth",
+        "url": "https://github.com/jmeridth"
+      },
       "description": "Personal collection of Claude Code skills for git workflow, GitHub Actions, Go development, code review, and productivity."
     }
   ]
