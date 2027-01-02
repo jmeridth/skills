@@ -84,7 +84,7 @@ First come, first served. Whoever claims an issue first gets first chance at the
 - `author`: the issue author offered to fix their own issue
 - `request`: someone else who is not a maintainer asked to take it in a comment ("can I take this", "assign me")
 
-The script drops requests from maintainers, requests on an assigned issue, and requests made after another author's PR for the issue opened. When several people asked, `offer` is the earliest claim that has not lapsed, and `queued` lists the rest in order. An issue author's offer usually comes first, since it sits in the body.
+An assignment ends the queue: the script tracks no claim on an issue with any assignee, the issue author's own offer included. It also drops requests from maintainers and requests made after another author's PR for the issue opened. When several people asked, `offer` is the earliest claim that has not lapsed, and `queued` lists the rest in order. An issue author's offer usually comes first, since it sits in the body.
 
 Read `offers` and `offers_new`:
 
@@ -96,7 +96,9 @@ Read `offers` and `offers_new`:
   "$SCRIPT" --mark-offers owner/repo 12,40
   ```
 
-- A maintainer reply moves a claim to `replied`, and 7 days after the reply to `lapsed`. Neither is listed in `offers`. Once the first claim lapses, the next one in line becomes `offer`
+  The memo records each issue with its current claimant. When that claim lapses and the next person in line moves up, the issue shows in `offers_new` again. Ping for the new claimant
+
+- A maintainer reply moves a claim to `replied`, and 7 days after the reply to `lapsed`. Neither is listed in `offers`. One maintainer reply counts for every claim in the queue made before it, so the whole queue can lapse at once. Once the first claim lapses, the next one in line becomes `offer`
 - A feature claim, offer or request, that adds a command, flag, config key or exported API needs the operator's scope decision before any go-ahead. Say so in the ping
 
 Correct, for a request:

@@ -23,15 +23,17 @@ run_fresh() {
 # ic <login> <ts> <body> [assoc]: one issue comment node.
 ic() { jq -cn --arg l "$1" --arg t "$2" --arg b "$3" --arg a "${4:-NONE}" '{author: {login: $l}, authorAssociation: $a, createdAt: $t, body: $b}'; }
 
-# linked_issue <author> <assoc> <body> <comments-json> [pr-created] [assignees-json]:
+# linked_issue <author> <assoc> <body> <comments-json> [pr-created] [assignees-json] [assigned-json]:
 # make PR 3 close issue 7 with the given author, body, comments and assignees.
+# assigned-json lists the issue's assignment events as [{login, at}].
 linked_issue() {
   bsview 3 "$(jq -cn --arg a "$1" --arg as "$2" --arg b "$3" --argjson c "$4" --arg o "${5:-2026-10-20T00:00:00Z}" \
-    --argjson asg "${6:-[]}" '{
+    --argjson asg "${6:-[]}" --argjson ev "${7:-[]}" '{
     createdAt: $o,
     closingIssuesReferences: {nodes: [{number: 7, createdAt: "2026-10-01T00:00:00Z",
       authorAssociation: $as, body: $b, author: {login: $a}, comments: {nodes: $c},
-      assignees: {nodes: [$asg[] | {login: .}]}}]}}')"
+      assignees: {nodes: [$asg[] | {login: .}]},
+      timelineItems: {nodes: [$ev[] | {createdAt: .at, assignee: {login: .login}}]}}]}}')"
 }
 
 row() { jq -c ".prs[0] | $1" <<<"$output"; }
@@ -112,17 +114,42 @@ row() { jq -c ".prs[0] | $1" <<<"$output"; }
   [ "$(row '[.action, .offer_holds]')" = '["review",[]]' ]
 }
 
-@test "no hold for a maintainer's request, an assigned issue, or a request after the PR opened" {
+@test "no hold for a maintainer's request, an issue assigned to the PR author, or a request after the PR opened" {
   linked_issue alice NONE "Steps to reproduce" "[$(ic dave 2026-10-02T00:00:00Z "I'll take this" MEMBER)]"
   run_repo o/r
   [ "$(row '[.action, .offer_holds]')" = '["review",[]]' ]
-  linked_issue alice NONE "Steps to reproduce" "[$(ic dave 2026-10-02T00:00:00Z 'Can I take this?')]" \
-    2026-10-20T00:00:00Z '["erin"]'
+  linked_issue alice NONE "Happy to open a PR" "[$(ic dave 2026-10-02T00:00:00Z 'Can I take this?')]" \
+    2026-10-20T00:00:00Z '["carol"]' '[{"login": "carol", "at": "2026-10-10T00:00:00Z"}]'
   run_fresh o/r
   [ "$(row '[.action, .offer_holds]')" = '["review",[]]' ]
   linked_issue alice NONE "Steps to reproduce" "[$(ic dave 2026-10-25T00:00:00Z 'Can I take this?')]"
   run_fresh o/r
   [ "$(row '[.action, .offer_holds]')" = '["review",[]]' ]
+}
+
+@test "an assignee holds another author's PR for 7 days from the assignment" {
+  linked_issue alice NONE "Happy to open a PR" "[$(ic dave 2026-10-02T00:00:00Z 'Can I take this?')]" \
+    2026-10-20T00:00:00Z '["erin"]' \
+    '[{"login": "erin", "at": "2026-10-05T00:00:00Z"}, {"login": "erin", "at": "2026-10-26T00:00:00Z"}]'
+  run_repo o/r
+  [ "$(row '[.action, .auto, [.offer_holds[] | [.kind, .by, .offer_at, .state]]]')" = '["hold",false,[["assignee","erin","2026-10-26T00:00:00Z","go_ahead"]]]' ]
+  [[ "$(row '.reasons | join(" | ")')" == *"issue #7 is assigned to erin since 2026-10-26: theirs for 7 days"* ]]
+  REASSESS_NOW="2026-11-03T00:00:00Z" run_fresh o/r
+  [ "$(row '[.action, .offer_holds]')" = '["review",[]]' ]
+}
+
+@test "an assignee holds a PR on an issue the PR author wrote" {
+  linked_issue carol NONE "Steps to reproduce" "[]" 2026-10-20T00:00:00Z '["erin"]' \
+    '[{"login": "erin", "at": "2026-10-28T00:00:00Z"}]'
+  run_repo o/r
+  [ "$(row '[.action, (.offer_holds[0] | [.kind, .by])]')" = '["hold",["assignee","erin"]]' ]
+}
+
+@test "an assignment with no event in the timeline asks the operator" {
+  linked_issue alice NONE "Steps to reproduce" "[]" 2026-10-20T00:00:00Z '["erin"]'
+  run_repo o/r
+  [ "$(row '[.action, (.offer_holds[0] | [.kind, .by, .offer_at, .state])]')" = '["hold",["assignee","erin",null,"ask"]]' ]
+  [[ "$(row '.reasons | join(" | ")')" == *"issue #7 is assigned to erin: ask them first"* ]]
 }
 
 @test "the hold applies only to bucket C" {

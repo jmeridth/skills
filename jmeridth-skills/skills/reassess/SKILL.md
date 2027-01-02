@@ -65,7 +65,7 @@ Output:
 {
   "prs": [{"repo": "", "number": 0, "title": "", "author": "", "bucket": "A|B|C|null",
            "isDraft": false, "draft_candidate": false, "maintainer_wait": false,
-           "offer_holds": [{"number": 0, "kind": "author|request", "by": "", "offer_at": "", "reply_at": "or null",
+           "offer_holds": [{"number": 0, "kind": "author|request|assignee", "by": "", "offer_at": "", "reply_at": "or null",
                             "answer_at": "or null", "state": "ask|asked|go_ahead|answered"}],
            "head_sha": "", "action": "comments|review|wait|hold|draft", "acted": false, "auto": false,
            "ci_awaiting": [0], "ci_risk_paths": [], "ci_scanned": false,
@@ -92,12 +92,13 @@ What the buckets mean (the script applies these; use them to explain, not to rec
 - Bucket B rows are never gated. When another maintainer has engaged, `reasons` notes it
 - **Draft candidate** is a flag, not a bucket: required checks failing, or no author activity 7+ days after my review. A review of mine that approved the PR never counts. It never applies to my PRs or drafts
 - **Closed**: a PR I reviewed or commented on that merged or closed inside the window, newest first. It is never a row and never takes an action. A PR reopened since then is left out, since the open searches report it
-- **Offer hold** (`offer_holds`, action `hold`): a bucket C PR closes an issue that someone else claimed first, first come, first served. The claimant (`by`) is either the issue author, who offered to fix it in the body or their own comment (`kind: author`), or another person who asked to take it in a comment before the PR opened (`kind: request`). Only the earliest claim that has not lapsed holds. Maintainers never hold a PR, and a request on an assigned issue never does. The claimant gets first chance:
+- **Offer hold** (`offer_holds`, action `hold`): a bucket C PR closes an issue that someone else claimed first, first come, first served. The claimant (`by`) is either the issue author, who offered to fix it in the body or their own comment (`kind: author`), or another person who asked to take it in a comment before the PR opened (`kind: request`). A request made after the PR opened never holds it. Only the earliest claim that has not lapsed holds, and one maintainer reply counts for every claim made before it. Maintainers never hold a PR through a claim. The claimant gets first chance:
   - `ask`: no maintainer has replied since the claim. Ask the claimant whether they still want it
   - `asked`: a maintainer replied after the PR opened. The claimant has 3 days to answer
   - `go_ahead`: a maintainer replied before the PR opened. The claimant has 7 days to open their own PR
   - `answered`: the claimant replied after the maintainer. The operator decides
   - A hold past its window lapses, and the row goes back to `review`
+- **Assignee hold** (`kind: assignee`): an assignment ends the claim queue. A PR that closes an issue assigned to someone other than the PR author holds like a go-ahead: the assignee (`by`) has 7 days from the assignment (`offer_at`) to open their own PR, then the hold lapses. An issue assigned to the PR author holds nothing. When the script finds no assignment event, the state is `ask` and the operator decides
 - **`action`** is the recommended action: `comments` for A, `review` for B and C, `hold` for a C row with `offer_holds`, `wait` for a C row with `maintainer_wait`, `draft` for a draft candidate with no bucket
 - **`acted`**: the memo holds this row's action at its current head SHA
 - **`ci_awaiting`**: IDs of CI runs at the head SHA that wait for maintainer approval (fork PRs). Always empty on my own PRs

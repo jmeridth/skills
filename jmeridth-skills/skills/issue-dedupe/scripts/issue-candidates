@@ -36,9 +36,10 @@ kind, by, at, status, maintainer_reply_at, other_prs, queued).
 
 A claim is kind "author" when the non-maintainer issue author offers to fix
 it, in the body or a comment, and kind "request" when anyone else who is not
-a maintainer asks to take it in a comment. Requests count only on an issue
-nobody is assigned to, and only when made before another author's PR for the
-issue opened. Each claim's status is "waiting" when no maintainer has
+a maintainer asks to take it in a comment. An issue with any assignee tracks
+no claim at all. Requests count only when made before another author's PR
+for the issue opened. One maintainer reply after a claim counts for every
+claim in the queue made before it. Each claim's status is "waiting" when no maintainer has
 commented since it, "taken" when another author's PR is open for the issue
 and no maintainer has commented since it, "replied" when a maintainer
 replied less than 7 days ago, and "lapsed" 7 days after that reply.
@@ -55,7 +56,11 @@ ${XDG_STATE_HOME:-~/.local/state}/jmeridth-skills/issue-dedupe.json.
 repo's last sweep, so the next run reports only issues created after it.
 
 --mark-offers records offers already reported to the operator, so
-offers_new leaves them out. It adds to the numbers already recorded.
+offers_new leaves them out. It reads the repo's issues and records each
+number with its current first claimant, added to those already recorded.
+When that claim lapses and the next claimant moves up, the issue is new
+again. A memo from an older version, numbers only, is settled on each
+issue's current claimant the first time it is read, without a ping.
 
 Exit codes: 1 generic, 3 rate limit, 4 gh not authenticated.
 USAGE
@@ -165,20 +170,22 @@ fetch_issues() {
               | [$cs[] | select(.body | test($re; "i"))] as $claimed
               | (if ((.body // "") | test($re; "i")) then $created
                  else ([$claimed[] | select(.who == $issue_author) | .at] | min) end) as $offer_at
-              # The issue author offers first. Anyone else who is not a
-              # maintainer requests the issue in a comment, on an issue nobody
-              # is assigned to, before another author opened a PR for it.
-              | ((if $offer_at == null or (.authorAssociation | maint) then []
+              # An assignment ends the queue: an assigned issue tracks no
+              # claim. Otherwise the issue author offers first, and anyone
+              # else who is not a maintainer requests the issue in a comment
+              # before another author opened a PR for it.
+              | (if (.assignees.nodes | length) > 0 then []
+                 else
+                 (if $offer_at == null or (.authorAssociation | maint) then []
                   else [{kind: "author", by: $issue_author, at: $offer_at}] end)
-                 + (if (.assignees.nodes | length) > 0 then []
-                    else [$claimed[]
-                          | select(.who != $issue_author and (.assoc | maint | not)
-                                   and (.who | endswith("[bot]") | not))
-                          | . as $c
-                          | select(any($open[]; .author != $c.who and .createdAt <= $c.at) | not)]
-                         | group_by(.who) | map(min_by(.at))
-                         | map({kind: "request", by: .who, at})
-                    end)
+                 + ([$claimed[]
+                     | select(.who != $issue_author and (.assoc | maint | not)
+                              and (.who | endswith("[bot]") | not))
+                     | . as $c
+                     | select(any($open[]; .author != $c.who and .createdAt <= $c.at) | not)]
+                    | group_by(.who) | map(min_by(.at))
+                    | map({kind: "request", by: .who, at}))
+                 end
                  | map(. as $c
                        | ([$cs[] | select(.who != $c.by and (.assoc | maint) and .at > $c.at) | .at]
                           | min) as $reply
@@ -212,6 +219,24 @@ fetch_issues() {
     | sort_by(.createdAt)' <<<"$raw"
 }
 
+# SEEN_JQ: jq defs for the offers memo. Each entry is {number, by}: an offer
+# already reported for that claimant. A bare number from an older memo, or an
+# issue with no offer when it was marked, becomes {number, by: null}, and
+# resolve($issues) settles it on the issue's current claimant, so the claim
+# already reported stays quiet and only the next claimant pings.
+# shellcheck disable=SC2016 # jq variables, not shell expansions
+SEEN_JQ='
+def seen_norm: map(if type == "number" then {number: ., by: null} else . end);
+def resolve($issues):
+  seen_norm
+  | map(. as $e
+        | if $e.by == null
+          then ([$issues[] | select(.number == $e.number) | .offer.by // empty] | first) as $by
+               | if $by == null then $e else {number: $e.number, by: $by} end
+          else $e end)
+  | unique_by([.number, .by]) | sort_by(.number, .by);
+'
+
 state_path() {
   printf '%s\n' "${STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/jmeridth-skills/issue-dedupe.json}"
 }
@@ -237,16 +262,28 @@ mark_swept() {
   mv "$tmp" "$path"
 }
 
-mark_offers() {
-  local repo="$1" nums="$2" path tmp
-  [[ "$repo" =~ $REPO_RE ]] || die "--mark-offers expects OWNER/REPO, got: $repo"
-  [[ "$nums" =~ ^[0-9]+(,[0-9]+)*$ ]] || die "--mark-offers expects issue numbers like 12,40, got: $nums"
+# write_seen <repo> <seen-json>: store the repo's offers memo.
+write_seen() {
+  local path tmp
   path=$(state_path)
   mkdir -p "$(dirname "$path")"
   tmp=$(mktemp "$path.XXXXXX")
-  read_state | jq --arg r "$repo" --arg n "$nums" \
-    '.[$r].offers_seen = ((.[$r].offers_seen // []) + ($n | split(",") | map(tonumber)) | unique)' >"$tmp"
+  read_state | jq --arg r "$1" --argjson s "$2" '.[$r].offers_seen = $s' >"$tmp"
   mv "$tmp" "$path"
+}
+
+# mark_offers <repo> <numbers>: record each issue's current first claimant as
+# reported. It reads the repo's issues to learn who that is.
+mark_offers() {
+  local repo="$1" nums="$2" issues seen
+  [[ "$repo" =~ $REPO_RE ]] || die "--mark-offers expects OWNER/REPO, got: $repo"
+  [[ "$nums" =~ ^[0-9]+(,[0-9]+)*$ ]] || die "--mark-offers expects issue numbers like 12,40, got: $nums"
+  require_auth
+  NOW=${ISSUE_DEDUPE_NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
+  issues=$(fetch_issues "$repo") || exit $?
+  seen=$(read_state | jq -c --arg r "$repo" --arg n "$nums" --argjson i "$issues" "$SEEN_JQ"'
+    (.[$r].offers_seen // []) + ($n | split(",") | map(tonumber)) | resolve($i)')
+  write_seen "$repo" "$seen"
 }
 
 main() {
@@ -303,12 +340,17 @@ main() {
   [[ "$repo" =~ $REPO_RE ]] || die "expected OWNER/REPO, got: $repo"
   require_auth
 
-  local now issues last seen related='[]' other other_issues
+  local now issues last stored seen related='[]' other other_issues
   now=${ISSUE_DEDUPE_NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
   NOW="$now"
   issues=$(fetch_issues "$repo") || exit $?
   last=$(read_state | jq -c --arg r "$repo" '.[$r].last_swept // null')
-  seen=$(read_state | jq -c --arg r "$repo" '.[$r].offers_seen // []')
+  stored=$(read_state | jq -c --arg r "$repo" '.[$r].offers_seen // []')
+  seen=$(jq -cn --argjson s "$stored" --argjson i "$issues" "$SEEN_JQ"'$s | resolve($i)')
+  # Settle bare numbers from an older memo on today's claimant, once.
+  if [[ "$stored" != "[]" && "$seen" != "$stored" ]]; then
+    write_seen "$repo" "$seen"
+  fi
   for other in ${also[@]+"${also[@]}"}; do
     other_issues=$(fetch_issues "$other") || exit $?
     related=$(jq -c --arg r "$other" --argjson i "$other_issues" \
@@ -324,7 +366,8 @@ main() {
       new: [$issues[] | select($last == null or .createdAt > $last) | .number],
       issues: $issues, related: $related,
       offers: $offers,
-      offers_new: [$offers[] | select(.number as $n | $seen | index($n) | not) | .number]
+      offers_new: [$offers[] | . as $o
+                   | select(any($seen[]; .number == $o.number and .by == $o.by) | not) | .number]
     }'
 }
 

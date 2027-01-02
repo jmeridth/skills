@@ -304,6 +304,15 @@ ic() { jq -cn --arg l "$1" --arg t "$2" --arg b "$3" --arg a "${4:-NONE}" '{auth
   [ "$(jq -c '.offers' <<<"$output")" = '[]' ]
 }
 
+@test "an assigned issue tracks no claim, not even the issue author's offer" {
+  issues_fixture o/r "$(page "$(issue 5 2026-12-01T00:00:00Z alice NONE \
+    "{\"body\": \"Happy to open a PR\", \"assignees\": {\"nodes\": [{\"login\": \"erin\"}]}, \"comments\": {\"nodes\": [$(ic carol 2026-12-02T00:00:00Z 'Can I take this?')]}}")")"
+  run_script o/r
+  [ "$(jq -c '.issues[0].offer' <<<"$output")" = 'null' ]
+  [ "$(jq -c '[.offers, .offers_new]' <<<"$output")" = '[[],[]]' ]
+  [ "$(jq -c '[.issues[0].claims[] | [.login, .via]]' <<<"$output")" = '[["erin","assignee"],["alice","body"],["carol","comment"]]' ]
+}
+
 @test "a request made after another author's PR opened is not tracked" {
   issues_fixture o/r "$(page "$(issue 5 2026-11-20T00:00:00Z alice NONE \
     "{\"closedByPullRequestsReferences\": {\"nodes\": [$(pr_ref o/r 9)]}, \"comments\": {\"nodes\": [$(ic carol 2026-12-02T00:00:00Z 'Can I take this?')]}}")")"
@@ -333,7 +342,44 @@ ic() { jq -cn --arg l "$1" --arg t "$2" --arg b "$3" --arg a "${4:-NONE}" '{auth
   run_script --mark-offers o/r 5,7
   run_script o/r
   [ "$(jq -c '[[.offers[].number], .offers_new]' <<<"$output")" = '[[5,6],[6]]' ]
-  [ "$(jq -c '.["o/r"].offers_seen' "$XDG_STATE_HOME/jmeridth-skills/issue-dedupe.json")" = '[5,7]' ]
+  [ "$(jq -c '.["o/r"].offers_seen' "$XDG_STATE_HOME/jmeridth-skills/issue-dedupe.json")" = '[{"number":5,"by":"alice"},{"number":7,"by":null}]' ]
+}
+
+# lapse_fixture: issue 5 where carol asked first. With "lapsed", a maintainer
+# replied to carol more than 7 days ago and dave asked after that.
+lapse_fixture() {
+  if [ "${1:-}" = lapsed ]; then
+    issues_fixture o/r "$(page "$(issue 5 2026-12-01T00:00:00Z alice NONE \
+      "{\"comments\": {\"nodes\": [$(ic carol 2026-12-02T00:00:00Z 'Can I take this?'), $(ic me 2026-12-03T00:00:00Z 'Sure' MEMBER), $(ic dave 2026-12-05T00:00:00Z 'Can I take this?')]}}")")"
+  else
+    issues_fixture o/r "$(page "$(issue 5 2026-12-01T00:00:00Z alice NONE \
+      "{\"comments\": {\"nodes\": [$(ic carol 2026-12-02T00:00:00Z 'Can I take this?')]}}")")"
+  fi
+}
+
+@test "the next requester pings once the first claim lapses" {
+  lapse_fixture
+  run_script --mark-offers o/r 5
+  [ "$status" -eq 0 ]
+  run_script o/r
+  [ "$(jq -c '.offers_new' <<<"$output")" = '[]' ]
+  lapse_fixture lapsed
+  run_script o/r
+  [ "$(jq -c '[.offers[0].by, .offers_new]' <<<"$output")" = '["dave",[5]]' ]
+}
+
+@test "an old memo of bare numbers migrates quietly to the current claimant" {
+  state="$XDG_STATE_HOME/jmeridth-skills/issue-dedupe.json"
+  mkdir -p "$(dirname "$state")"
+  echo '{"o/r": {"last_swept": "2026-12-01T00:00:00Z", "offers_seen": [5, 9]}}' >"$state"
+  lapse_fixture
+  run_script o/r
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.offers_new' <<<"$output")" = '[]' ]
+  [ "$(jq -c '.["o/r"] | [.last_swept, .offers_seen]' "$state")" = '["2026-12-01T00:00:00Z",[{"number":5,"by":"carol"},{"number":9,"by":null}]]' ]
+  lapse_fixture lapsed
+  run_script o/r
+  [ "$(jq -c '.offers_new' <<<"$output")" = '[5]' ]
 }
 
 @test "--mark-offers rejects a malformed list" {
