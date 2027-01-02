@@ -23,23 +23,30 @@ Prints one JSON object for OWNER/REPO:
   last_swept, or every open issue on the first sweep), issues (each open
   issue, oldest first), related (open issues of each --also repo, for
   cross-repo duplicates: number, title, url, createdAt, author), offers
-  (issues whose author offered to fix them and still waits on a maintainer
-  or lost the fix to another author's PR) and offers_new (the offers not yet
-  recorded with --mark-offers).
+  (issues whose first claim still waits on a maintainer or lost the fix to
+  another author's PR) and offers_new (the offers not yet recorded with
+  --mark-offers).
 
 Each issue carries number, title, url, body (first 2000 characters),
 author, maintainer (author is MEMBER, OWNER or COLLABORATOR), createdAt,
 labels, linked_prs (open PRs that close it), mentioned_prs (other open PRs
 that reference it), claims (assignees, and comments that read like
-"I'd like to work on this"), and offer (null, or the issue author's own
-offer to fix it: by, at, status, maintainer_reply_at, other_prs).
+"I'd like to work on this"), and offer (null, or the first claim on it:
+kind, by, at, status, maintainer_reply_at, other_prs, queued).
 
-An offer comes from a non-maintainer issue author, in the body or a comment,
-on an issue with no open PR by that author. Its status is "waiting" when no
-maintainer has commented since the offer, "taken" when another author's PR
-is open for the issue and no maintainer has commented since the offer,
-"replied" when a maintainer replied less than 7 days ago, and "lapsed" 7
-days after that reply. offers lists the "waiting" and "taken" ones.
+A claim is kind "author" when the non-maintainer issue author offers to fix
+it, in the body or a comment, and kind "request" when anyone else who is not
+a maintainer asks to take it in a comment. Requests count only on an issue
+nobody is assigned to, and only when made before another author's PR for the
+issue opened. Each claim's status is "waiting" when no maintainer has
+commented since it, "taken" when another author's PR is open for the issue
+and no maintainer has commented since it, "replied" when a maintainer
+replied less than 7 days ago, and "lapsed" 7 days after that reply.
+
+The earliest claim that has not lapsed is the issue's offer; the others that
+have not lapsed are its queued list. offer is null when the issue author or
+the offer's claimant has a PR open. offers lists the "waiting" and "taken"
+ones.
 
 --state is the sweep memo. Default:
 ${XDG_STATE_HOME:-~/.local/state}/jmeridth-skills/issue-dedupe.json.
@@ -155,20 +162,41 @@ fetch_issues() {
               | [.comments.nodes[] | {who: (.author.login // "ghost"),
                                       assoc: (.authorAssociation // "NONE"),
                                       at: .createdAt, body: (.body // "")}] as $cs
+              | [$cs[] | select(.body | test($re; "i"))] as $claimed
               | (if ((.body // "") | test($re; "i")) then $created
-                 else ([$cs[] | select(.who == $issue_author and (.body | test($re; "i"))) | .at]
-                       | min) end) as $offer_at
-              | ([$cs[] | select(.who != $issue_author and (.assoc | maint)
-                                 and $offer_at != null and .at > $offer_at) | .at] | min) as $reply
-              | [$open[] | select(.author != $issue_author)] as $others
-              | if $offer_at == null or (.authorAssociation | maint)
-                   or any($open[]; .author == $issue_author) then null
-                else {by: $issue_author, at: $offer_at, maintainer_reply_at: $reply,
-                      other_prs: [$others[] | {repo, number, author}],
-                      status: (if $reply == null then
-                                 (if ($others | length) > 0 then "taken" else "waiting" end)
-                               elif (($now | fromdateiso8601) - ($reply | fromdateiso8601)) < 604800
-                               then "replied" else "lapsed" end)}
+                 else ([$claimed[] | select(.who == $issue_author) | .at] | min) end) as $offer_at
+              # The issue author offers first. Anyone else who is not a
+              # maintainer requests the issue in a comment, on an issue nobody
+              # is assigned to, before another author opened a PR for it.
+              | ((if $offer_at == null or (.authorAssociation | maint) then []
+                  else [{kind: "author", by: $issue_author, at: $offer_at}] end)
+                 + (if (.assignees.nodes | length) > 0 then []
+                    else [$claimed[]
+                          | select(.who != $issue_author and (.assoc | maint | not)
+                                   and (.who | endswith("[bot]") | not))
+                          | . as $c
+                          | select(any($open[]; .author != $c.who and .createdAt <= $c.at) | not)]
+                         | group_by(.who) | map(min_by(.at))
+                         | map({kind: "request", by: .who, at})
+                    end)
+                 | map(. as $c
+                       | ([$cs[] | select(.who != $c.by and (.assoc | maint) and .at > $c.at) | .at]
+                          | min) as $reply
+                       | [$open[] | select(.author != $c.by)] as $others
+                       | $c + {maintainer_reply_at: $reply,
+                               other_prs: [$others[] | {repo, number, author}],
+                               status: (if $reply == null then
+                                          (if ($others | length) > 0 then "taken" else "waiting" end)
+                                        elif (($now | fromdateiso8601) - ($reply | fromdateiso8601)) < 604800
+                                        then "replied" else "lapsed" end)})
+                 | sort_by(.at)) as $cands
+              # First come, first served: the earliest claim that has not
+              # lapsed is primary and the rest queue behind it.
+              | ([$cands[] | select(.status != "lapsed")]) as $live
+              | (if ($live | length) > 0 then $live[0] else $cands[0] end) as $primary
+              | if $primary == null or any($open[]; .author == $issue_author or .author == $primary.by)
+                then null
+                else $primary + {queued: [$live[] | select(.by != $primary.by) | {kind, by, at, status}]}
                 end
             ),
             claims: (
