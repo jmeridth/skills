@@ -8,7 +8,7 @@ argument-hint: owner/repo [--also owner/other-repo]
 
 Run this unattended. It closes clear duplicates and asks PR authors to retarget on its own, and pings the operator only for the cases listed under "Ask first".
 
-A script does the gathering: every open issue, its linked and mentioned PRs, its claims, the issue author's own offer to fix it, and which issues are new since the last sweep. Judging whether two issues ask for the same thing stays with you. Never recompute what the script reports.
+A script does the gathering: every open issue, its linked and mentioned PRs, its claims, the first claim still waiting on a maintainer, and which issues are new since the last sweep. Judging whether two issues ask for the same thing stays with you. Never recompute what the script reports.
 
 ### 1. Run the script (mandatory, always first)
 
@@ -77,20 +77,41 @@ Read `claims` on the kept issue.
 - When the kept issue was claimed less than 7 days ago and the claimant has no PR, do not retarget another author's PR onto it. Ask first.
 - When the claim is 7 or more days old with no PR, the claim has lapsed. Treat the issue as unclaimed.
 
-### 6. Flag offers waiting on a maintainer
+### 6. Flag claims waiting on a maintainer
 
-An issue author who offers to fix their own issue gets first claim on the PR. Our silence never makes that claim lapse. Read `offers` and `offers_new`:
+First come, first served. Whoever claims an issue first gets first chance at the PR, and our silence never makes that claim lapse. Each issue's `offer` is its first live claim, with a `kind`:
 
-- `waiting`: the author offered, and no maintainer has replied since. Check the bug is still real on the default branch, then propose a go-ahead comment, or a pointer to the PR or commit that already fixed it
-- `taken`: the author offered, got no reply, and someone else's PR (`other_prs`) is open for the issue. Propose a comment asking the issue author whether they still want it, with a 3-day reply window. `reassess` holds that PR until then
+- `author`: the issue author offered to fix their own issue
+- `request`: someone else who is not a maintainer asked to take it in a comment ("can I take this", "assign me")
+
+An assignment ends the queue: the script tracks no claim on an issue with any assignee, the issue author's own offer included. It also drops requests from maintainers and requests made after another author's PR for the issue opened. When several people asked, `offer` is the earliest claim that has not lapsed, and `queued` lists the rest in order. An issue author's offer usually comes first, since it sits in the body.
+
+Read `offers` and `offers_new`:
+
+- `waiting`: no maintainer has replied since the claim. Check the bug is still real on the default branch, then propose a go-ahead comment to the claimant, or a pointer to the PR or commit that already fixed it. Name anyone in `queued` in the ping, not in the comment
+- `taken`: no reply, and someone else's PR (`other_prs`) is open for the issue. Propose a comment asking the claimant whether they still want it, with a 3-day reply window. `reassess` holds that PR until then
 - Ping only the numbers in `offers_new`. After pinging, record them so later sweeps stay quiet:
 
   ```bash
   "$SCRIPT" --mark-offers owner/repo 12,40
   ```
 
-- A maintainer reply moves an offer to `replied`, and 7 days after the reply to `lapsed`. Neither is listed in `offers`
-- A feature offer that adds a command, flag, config key or exported API needs the operator's scope decision before any go-ahead. Say so in the ping
+  The memo records each issue with its current claimant. When that claim lapses and the next person in line moves up, the issue shows in `offers_new` again. Ping for the new claimant
+
+- A maintainer reply moves a claim to `replied`, and 7 days after the reply to `lapsed`. Neither is listed in `offers`. One maintainer reply counts for every claim in the queue made before it, so the whole queue can lapse at once. Once the first claim lapses, the next one in line becomes `offer`
+- A feature claim, offer or request, that adds a command, flag, config key or exported API needs the operator's scope decision before any go-ahead. Say so in the ping
+
+Correct, for a request:
+
+```
+:robot: Thanks for offering. It's yours, go ahead and open a PR that links this issue.
+```
+
+Wrong, a go-ahead on a new flag before the operator decided scope:
+
+```
+:robot: Go ahead and add the --force flag.
+```
 
 ### 7. Act
 
@@ -144,7 +165,7 @@ Batch all of these from one sweep into a single message to the operator, one lin
 - Swapping which issue to keep
 - A duplicate's PR that fails a gate, or a PR on each issue
 - A recent claim on the kept issue that conflicts with another author's PR
-- Each issue in `offers_new`, with the proposed comment
+- Each issue in `offers_new`, with its claimant, `kind`, anyone `queued`, and the proposed comment
 
 Everything else is not a ping. Report closes and retarget requests in one short log line.
 

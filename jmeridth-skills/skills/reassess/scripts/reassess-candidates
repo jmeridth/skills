@@ -304,7 +304,7 @@ PARALLEL=4
 CHECKS_TTL=1800
 # My own PRs read for babysit are reused for at most this many seconds.
 BABYSIT_TTL=300
-CACHE_VERSION=2
+CACHE_VERSION=4
 # A cached push permission is looked up again after PERM_TTL seconds.
 PERM_TTL=86400
 
@@ -546,7 +546,7 @@ closed_details() {
 # Fields read for every PR. Comments, reviews and commits keep their newest
 # 100, files and review threads their first 100.
 PR_FIELDS='headRefOid createdAt
-closingIssuesReferences(first: 5) { nodes { number createdAt authorAssociation body author { login } comments(last: 50) { nodes { author { login } authorAssociation createdAt body } } } }
+closingIssuesReferences(first: 5) { nodes { number createdAt authorAssociation body author { login } assignees(first: 10) { nodes { login } } timelineItems(itemTypes: [ASSIGNED_EVENT], last: 20) { nodes { ... on AssignedEvent { createdAt assignee { ... on User { login } ... on Bot { login } } } } } comments(last: 50) { nodes { author { login } authorAssociation createdAt body } } } }
 comments(last: 100) { nodes { author { login __typename } databaseId url authorAssociation createdAt body } }
 reviews(last: 100) { nodes { author { login __typename } databaseId url authorAssociation submittedAt state body } }
 commits(last: 100) { nodes { commit { committedDate authors(first: 10) { nodes { user { login } } } } } }
@@ -616,6 +616,9 @@ def facts($bs):
      issues: [.closingIssuesReferences.nodes[]?
               | {number, created_at: .createdAt, author: (.author.login // "ghost"),
                  assoc: (.authorAssociation // "NONE"), body: (.body // ""),
+                 assignees: [.assignees.nodes[]?.login],
+                 assigned: [.timelineItems.nodes[]? | select(.assignee.login? != null)
+                            | {login: .assignee.login, at: .createdAt}],
                  comments: [.comments.nodes[]? | {who: (.author.login // "ghost"),
                             assoc: (.authorAssociation // "NONE"), at: .createdAt,
                             body: (.body // "")}]}],
@@ -755,31 +758,64 @@ def latest: if length == 0 then null else max end;
 def secs: fromdateiso8601;
 def days_ago: ((($now | secs) - secs) / 86400 | floor | tostring) + " days ago";
 def maint: IN("MEMBER", "OWNER", "COLLABORATOR");
-# offers($pr): closing issues of the PR whose non-maintainer author offered to
-# fix them and is not the PR author. A maintainer reply before the PR
-# opened is a go-ahead and holds the PR for 7 days; one after it asks the
-# issue author first and holds for 3 days. No reply, or an answer from the
-# issue author, holds it until the operator decides.
+# assignee_hold($i; $pr): an issue assigned to someone other than the PR
+# author holds the PR like a go-ahead: 7 days from the newest assignment of
+# an assignee. An issue assigned to the PR author holds nothing. With no
+# assignment event to read, the operator decides.
+def assignee_hold($i; $pr):
+  if any($i.assignees[]; . == $pr.author) then empty
+  else
+    ([($i.assigned // [])[] | select(.login as $l | $i.assignees | index($l))] | max_by(.at)) as $ev
+    | {number: $i.number, kind: "assignee", by: ($ev.login // $i.assignees[0]),
+       offer_at: ($ev.at // null), reply_at: ($ev.at // null), answer_at: null,
+       state: (if $ev == null then "ask"
+               elif (($now | secs) - ($ev.at | secs)) < 604800 then "go_ahead"
+               else "lapsed" end)}
+  end;
+# claim_hold($i; $pr; $opened): the first claim on an unassigned issue the PR
+# author did not write, when someone other than the PR author made it. A
+# claim is the offer to fix it from an issue author who is not a maintainer
+# (kind "author"), or a comment from another non-maintainer asking to take
+# it (kind "request"), made before the PR opened. The earliest claim that
+# has not lapsed holds. A maintainer reply before the PR opened is a
+# go-ahead and holds the PR for 7 days; one after it asks the claimant first
+# and holds for 3 days. No reply, or an answer from the claimant, holds it
+# until the operator decides.
+def claim_hold($i; $pr; $opened):
+  select($i.author != $pr.author)
+  | [$i.comments[] | select(.body | test($claim_re; "i"))] as $claimed
+  | (if ($i.body | test($claim_re; "i")) then $i.created_at
+     else ([$claimed[] | select(.who == $i.author) | .at] | min) end) as $offer_at
+  | ((if $offer_at == null or ($i.assoc | maint) then []
+      else [{kind: "author", by: $i.author, at: $offer_at}] end)
+     + ([$claimed[]
+         | select(.who != $i.author and (.assoc | maint | not) and (.who | isbot | not)
+                  and ($opened == null or .at < $opened))]
+        | group_by(.who) | map(min_by(.at))
+        | map({kind: "request", by: .who, at}))
+     | map(. as $c
+           | ([$i.comments[] | select(.who != $c.by and (.assoc | maint) and .at > $c.at) | .at]
+              | latest) as $reply
+           | ([$i.comments[] | select($reply != null and .who == $c.by and .at > $reply) | .at]
+              | latest) as $answer
+           | (if $reply != null and $opened != null and $reply < $opened then 604800 else 259200 end)
+             as $window
+           | {number: $i.number, kind: $c.kind, by: $c.by, offer_at: $c.at,
+              reply_at: $reply, answer_at: $answer,
+              state: (if $reply == null then "ask"
+                      elif $answer != null then "answered"
+                      elif (($now | secs) - ($reply | secs)) < $window
+                      then (if $window == 604800 then "go_ahead" else "asked" end)
+                      else "lapsed" end)})
+     | map(select(.state != "lapsed")) | sort_by(.offer_at) | first)
+  | select(. != null and .by != $pr.author);
+# offers($pr): for each closing issue, who holds it ahead of the PR author.
+# An assigned issue is held by its assignee and tracks no claim.
 def offers($pr):
   ($pr.facts.created_at // null) as $opened
   | [$pr.facts.issues[]?
-     | . as $i
-     | select($i.author != $pr.author and ($i.assoc | maint | not))
-     | (if ($i.body | test($claim_re; "i")) then $i.created_at
-        else ([$i.comments[] | select(.who == $i.author and (.body | test($claim_re; "i"))) | .at]
-              | min) end) as $offer_at
-     | select($offer_at != null)
-     | ([$i.comments[] | select(.who != $i.author and (.assoc | maint) and .at > $offer_at) | .at]
-        | latest) as $reply
-     | ([$i.comments[] | select($reply != null and .who == $i.author and .at > $reply) | .at]
-        | latest) as $answer
-     | (if $reply != null and $opened != null and $reply < $opened then 604800 else 259200 end) as $window
-     | {number: $i.number, by: $i.author, offer_at: $offer_at, reply_at: $reply, answer_at: $answer,
-        state: (if $reply == null then "ask"
-                elif $answer != null then "answered"
-                elif (($now | secs) - ($reply | secs)) < $window
-                then (if $window == 604800 then "go_ahead" else "asked" end)
-                else "lapsed" end)}];
+     | if ((.assignees // []) | length) > 0 then assignee_hold(.; $pr)
+       else claim_hold(.; $pr; $opened) end];
 def classify:
   . as $pr
   | $pr.facts as $f
@@ -881,8 +917,13 @@ def classify:
            else [] end)
         + (if $bucket == "A" and ($bots | length) > 0
            then ["bot review with inline comments from " + ($bots | join(", "))] else [] end)
-        + [$holds[] | "issue #\(.number) author \(.by) offered to fix it: "
+        + [$holds[] | (if .kind == "assignee" then
+                         "issue #\(.number) is assigned to \(.by)"
+                         + (if .offer_at != null then " since \(.offer_at[0:10])" else "" end) + ": "
+                       elif .kind == "request" then "issue #\(.number): \(.by) asked to take it: "
+                       else "issue #\(.number) author \(.by) offered to fix it: " end)
             + (if .state == "ask" then "ask them first"
+               elif .kind == "assignee" then "theirs for 7 days"
                elif .state == "answered" then "they answered; decide"
                elif .state == "asked" then "asked \(.reply_at | days_ago), waiting 3 days"
                else "go-ahead \(.reply_at | days_ago), theirs for 7 days" end)]
